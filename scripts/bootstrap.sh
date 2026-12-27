@@ -9,7 +9,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HERMES_REPO="${HERMES_REPO:-https://github.com/NousResearch/hermes-agent.git}"
 HERMES_SHA="${HERMES_SHA:-4f19896848cf7d09d934ec99c12f1c2e6c7de6ec}"
-RUNTIME_DIR="${SWARM_HERMES_RUNTIME:-$REPO_ROOT/.hermes-runtime}"
+RUNTIME_DIR="${SWARM_HERMES_RUNTIME:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-swarm-runtime/hermes-1.1.1}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
 
 UV="${UV:-}"
