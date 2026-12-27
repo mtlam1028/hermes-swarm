@@ -1,10 +1,18 @@
-# hermes-swarm — Implementation Plan (T3)
+# hermes-swarm — Research Brief (orchestrator input, T3)
 
-Scale: **T3** — single domain (code/engineering, owner `dev`), but the catalog
-publication is an irreversible external step. Chain: domain plan+execute (dev)
-→ one advisor go/no-go (this plan) → independent qa judge → publication.
-User standing approval 2026-12-27: proceed through publication on protocol
-gates without further opinion asks.
+Status: **research brief, not the binding plan.** Verified Phase-1 findings and
+a recommended architecture for the domain owner. Under DLE-IA the `dev` card
+authors its own implementation plan (recorded as `PLAN:` on the card) and may
+deviate from §4 where evidence says so. Scale: **T3** — single domain
+(code/engineering, owner `dev`), catalog publication is an irreversible external
+step. Chain: advisor go/no-go on this brief → dev plan+execute → independent qa
+judge → publication. User standing approval 2026-12-27: proceed through
+publication on protocol gates without further opinion asks.
+
+Note: a direct-execution prototype of §4 (10 modules) was archived to
+/opt/data/backups/hermes-swarm-direct-exec-20261227/ when the task was re-routed
+through the fleet protocol. It is prior art only — untested, unvalidated; dev
+owns the implementation and re-verifies every seam it relies on.
 
 ## 1. Product
 
