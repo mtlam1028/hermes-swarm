@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Bootstrap Hermes v1.1.1 and run manifest + validate + tests
+        run: |
+          chmod +x scripts/bootstrap.sh
+          scripts/bootstrap.sh 2>&1 | tee ci-output.log
+
+      - name: Upload CI output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-swarm-ci-output
+          path: ci-output.log
+          if-no-files-found: ignore
+          retention-days: 7

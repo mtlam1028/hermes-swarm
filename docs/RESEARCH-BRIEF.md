@@ -9,6 +9,26 @@ step. Chain: advisor go/no-go on this brief → dev plan+execute → independent
 judge → publication. User standing approval 2026-12-27: proceed through
 publication on protocol gates without further opinion asks.
 
+> **C10 errata (dev, post-ruling; advisor ruling 2026-12-27):**
+> 1. The §4 ✅ marks mean **"drafted in the archived prototype (untested prior
+>    art)"** — NOT done and NOT verified. The archived prototype was not reused
+>    as-is; the shipped implementation was written and verified separately.
+> 2. §3 "No per-task worktree seam in core (global flag) → plugin-managed git
+>    worktrees" is incomplete: Hermes v1.1.1 **does** have
+>    `delegation.worktree_isolation` (per-child worktree under
+>    `<repo>/.worktrees/subagent-<id>`, branch `hermes-subagent/<id>`, local
+>    terminal backend only, global all-or-nothing). What core lacks is a
+>    per-worker `share|branch` choice, a `land` command and a per-task switch.
+> 3. The brief's §3 claim that a plugin can spawn/continue/steer/stop children
+>    through `services.tools.call("delegate_task", …)` is **false on v1.1.1**:
+>    `delegate_task` is in `tools/calls.py::_AGENT_LOOP_TOOLS` and the nested
+>    call returns `delegate_task must be handled by the agent loop`
+>    (filed as NousResearch/hermes-agent#177386). The shipped plugin uses a
+>    documented hand-off for that capability; see docs/seam-issues.md.
+> 4. Live catalog re-check (2026-12-27): latest release is v1.1.1 so
+>    `requires_hermes: ">=1.1.1"` satisfies rule 14; rule 21 requires the entry
+>    file `plugin-catalog/hermes-swarm.yaml` (no existing entry with that name).
+
 Note: a direct-execution prototype of §4 (10 modules) was archived to
 /opt/data/backups/hermes-swarm-direct-exec-20261227/ when the task was re-routed
 through the fleet protocol. It is prior art only — untested, unvalidated; dev
@@ -66,13 +86,18 @@ Per-worker worktree `share|branch`; `/swarm land` merges, aborts on conflict.
 Known limitations to disclose in README + PR (rule 13):
 - No per-task model/provider field in vanilla delegate_task → pin is
   same-provider model-name rewrite only; cross-provider needs delegation.backend.
-- No per-task worktree seam in core (global flag) → plugin-managed git worktrees,
-  cooperative isolation; shell commands disclosed.
+- Core worktree isolation is a global, all-or-nothing config
+  (`delegation.worktree_isolation`, branch `hermes-subagent/<id>`, local backend
+  only); what core lacks is per-worker `share|branch` + `land` → plugin-managed
+  git worktrees, cooperative isolation; shell commands disclosed.
 - Gateway injection requires allow_gateway_injection opt-in.
 - Installed 1.0.0 cannot load SDK plugins; requires_hermes ">=1.1.1".
 - Quota: each active worker is a full agent session.
 
 ## 4. Architecture (repo /opt/data/hermes-swarm, branch main)
+
+Legend for the ✅/⬜ marks below: ✅ = **drafted in the archived prototype
+(untested prior art)**, not done or verified; ⬜ = not drafted there.
 
 ```
 plugin.yaml            generated provides_*; requires_hermes >=1.1.1; config_schema

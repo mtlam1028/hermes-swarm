@@ -1,0 +1,7 @@
+{
+  "name": "hermes-swarm",
+  "label": "Swarm",
+  "description": "Read-only board backend for the hermes-swarm Desktop pane",
+  "version": "0.1.0",
+  "api": "plugin_api.py"
+}

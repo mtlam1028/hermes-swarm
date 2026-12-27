@@ -1,0 +1,273 @@
+# hermes-swarm
+
+Antigravity-style `/swarm` for Hermes Agent, built only on the public Python
+plugin SDK (`hermes_sdk.Plugin`): a coordinator splits a task across named
+workers with clean context, a public append-only board carries every handoff,
+mentions route to wake/steer deliveries, a `@verifier` checks 2–4 workers, a
+deterministic `@monitor` posts a stall nudge, and `kill` is a permanent
+tombstone. MIT licensed.
+
+> **Scope note (honest):** this is a small, transparent coordinator plugin, not
+> a replacement for the richer `swarm-board` plugin (bwotec/hermes-swarm) in the
+> Hermes catalog. Shared prior art and the real feature differences are listed
+> in [docs/prior-art-swarm-board.md](docs/prior-art-swarm-board.md) and below.
+
+## Requirements
+
+- Hermes Agent **>= 1.1.1** with the Python plugin SDK (`hermes_sdk`, API
+  `0.1.0-beta`). Installed Hermes v1.0.0 has no `hermes_sdk` and cannot load
+  this plugin (`requires_hermes: ">=1.1.1"` in `plugin.yaml`).
+- Linux or macOS (worktree mode uses `git` via the terminal tool).
+- A working chat model and `delegate_task` (delegation) enabled.
+
+## Install
+
+From GitHub, pinned to a commit (the catalog entry pins the same SHA):
+
+```bash
+SHA=<40-hex commit sha>
+hermes plugins install mtlam1028/hermes-swarm --ref "$SHA" --enable
+```
+
+Then enable the plugin in the profile and allow the `/swarm` command to inject
+the coordinator turn on gateway-backed surfaces (classic CLI attached to a
+gateway, TUI, Desktop):
+
+```yaml
+# <profile>/config.yaml
+plugins:
+  enabled:
+    - hermes-swarm
+  entries:
+    hermes-swarm:
+      allow_gateway_injection: true
+      settings:
+        stall_minutes: 10
+        max_live_members: 8
+```
+
+Restart the gateway after installing (plugin discovery runs at start).
+
+Uninstall:
+
+```bash
+hermes plugins remove hermes-swarm
+```
+
+The Desktop half (`desktop/plugin.js`) is opt-in (`defaultEnabled: false`) and
+separately toggled in **Capabilities → Plugins**; the terminal-only plugin works
+without it.
+
+## Use
+
+| Command | Effect |
+|---|---|
+| `/swarm <task>` | Turns this conversation into the swarm coordinator: creates the swarm row, posts the task publicly, and injects a coordinator turn (requires `allow_gateway_injection` on gateway-backed surfaces). |
+| `/swarm status` | Swarm id/status, roster with states, per-member model/branch/group. |
+| `/swarm board [N]` | Newest N board posts (default `board_page`). |
+| `/swarm add <name> [--model M] [--worktree share\|branch] [--role worker\|verifier] <brief>` | Queues a spawn delivery; injects a coordinator turn to call `swarm_relay`. |
+| `/swarm say <@target> <text>` | Coordinator posts to the board; mentions queue wake/steer deliveries. |
+| `/swarm kill <name\|all>` | Queues a kill (lands branch changes first, aborts on conflict, then permanent tombstone). |
+| `/swarm land <name>` | Queues a merge of that worker's branch into the base branch (aborts on conflict). |
+| `/swarm stop` | Retires live members and stops the swarm (unlanded branch worktrees are reported). |
+
+Tools (called by the coordinator model):
+
+- `swarm_dispatch(tasks, context)` — validates names/live cap, creates member
+  rows and optional branch worktrees, and spawns workers with public briefs.
+- `swarm_post(text)` — any swarm session appends a public post (`@name`,
+  `@group`, `@all`, `@coordinator`).
+- `swarm_read(since, limit, include_events)` — board tail, roster, pending
+  deliveries.
+- `swarm_relay()` — coordinator-only; drains queued spawn/wake/steer/stop/land/
+  kill/model deliveries with state-machine guards.
+- `swarm_admin(action, name, model)` — `status | kill | stop | land | model`.
+
+Worker protocol (written into each worker's goal): post findings to the board
+with `swarm_post`, read with `swarm_read`, stay inside the brief's ownership
+boundary, finish with a final report mentioning `@coordinator`.
+
+## How it works
+
+- **State machine (C2).** `active` = a child turn is running → `steer`/`stop`
+  only; `waiting` = the child FINISHED, its conversation is retained and it is
+  eligible for `delegate_task action=continue` only; `stopped` = retired;
+  `killed` = permanent tombstone (no transitions out, name never reusable). A
+  wrong action is a guarded no-op plus a board event (`guard:<action>_on_<state>`),
+  never a control call.
+- **Identity (C4).** Swarms are keyed by `conv_key`: `ToolCall.conversation_id`
+  → gateway `session_key` → `services.sessions.lineage(session_id)[0]` → raw
+  `session_id`. Compression moving a session does not lose the swarm. Evidence:
+  [docs/c4-identity-evidence.md](docs/c4-identity-evidence.md).
+- **Board.** SQLite WAL in `services.data_dir` (`swarm.db`, schema v1 with
+  ordered migrations): `swarms`, `members`, `posts` (monotonic `#seq`),
+  `deliveries`, `events`.
+- **Hooks.** `subagent.started` binds a child to its member row by the
+  `[swarm:<id> @<name>]` marker at the start of its goal (fires on spawn and on
+  `continue`); `subagent.stopped` moves `active → waiting` and posts the child's
+  final summary to the board; `post_compaction` tracks session moves.
+- **Model pin.** `middleware.llm_request` returns
+  `ReplaceRequest(request={**event.request, "model": pin})` only for bound
+  swarm child sessions; outside them it returns `None` (no-op).
+- **Monitor.** One asyncio task per activation (`SetupContext.spawn`); a pure
+  predicate detects "all live members waiting and quiet past `stall_minutes`",
+  then posts `@monitor` on the board, queues a coordinator notify and
+  best-effort injects a coordinator turn. No model calls.
+- **Worktrees.** `worktree=branch` creates `git worktree` under
+  `.swarm-worktrees/<swarm>-<name>` on branch `swarm/<swarm>/<name>`; land
+  commits the worker's worktree changes, merges `--no-ff`, and runs
+  `git merge --abort` on conflict (`LAND_CONFLICT`), reporting the abort rather
+  than clobbering.
+
+## Known limitations and disclosures (rule 13 / advisor conditions)
+
+- **Programmatic spawn seam is missing (C9, issue
+  [#177386](https://github.com/NousResearch/hermes-agent/issues/177386)).**
+  `services.tools.call("delegate_task", …)` inside a plugin tool is refused by
+  Hermes v1.1.1's agent-loop intercept (`tools/calls.py:71,608` —
+  `delegate_task must be handled by the agent loop`). The plugin therefore runs
+  in **hand-off mode**: `swarm_dispatch`/`swarm_relay` build the exact
+  `delegate_task` arguments (markers intact) and the coordinator model calls the
+  native tool itself; the hooks then bind the child. No private import,
+  monkeypatch or side channel is used. If a future Hermes lets nested calls
+  dispatch, the same code path switches to auto mode. Details:
+  [docs/seam-issues.md](docs/seam-issues.md).
+- **Gateway injection flag.** `/swarm <task>` needs
+  `plugins.entries.hermes-swarm.allow_gateway_injection: true` on gateway-backed
+  surfaces; without it `ctx.session.inject` returns `False` and the reply says
+  `Coordinator turn NOT queued`.
+- **Surface variance (C3).** Interactive chats dispatch children in the
+  background; one-shot/cron/`delegation.gateway_mode` sessions join inline, and
+  a one-shot session has no next user turn for `/swarm` injection. `continue`
+  is unavailable in one-shot sessions and the relay records the host's refusal.
+  See [docs/surface-variance.md](docs/surface-variance.md).
+- **"Zero token cost while waiting" means idle (finished) children only.** An
+  active worker and the coordinator are full agent sessions.
+- **"The coordinator never does the technical work" is prompt-level guidance**,
+  not host enforcement; the plugin cannot stop the model from editing files.
+- **Quota warning.** Every active worker is a full agent session; a swarm burns
+  quota much faster than a single chat. Check before large dispatches.
+- **Model pin scope.** Same-provider model-name rewrite only; cross-provider
+  routing needs `delegation.provider`/`delegation.backend` and is not offered by
+  the public SDK. The middleware no-ops outside bound child sessions. Pin
+  changes apply to active workers on their next request and to waiting workers
+  on wake.
+- **System-prompt section caveat.** The coordinator protocol section is rendered
+  once per NEW session; an existing chat turned coordinator by `/swarm` relies
+  on the injected coordinator turn instead.
+- **Core worktree truth (C1).** Hermes v1.1.1 already has
+  `delegation.worktree_isolation`: a per-child worktree under
+  `<repo>/.worktrees/subagent-<id>` on branch `hermes-subagent/<id>`, local
+  backend only, **global and all-or-nothing**, with no `land` command and no
+  per-task switch. This plugin adds per-worker `share|branch` + `/swarm land`.
+  It reads `delegation.worktree_isolation` from the profile's `config.yaml`
+  (declared in `config_keys`; the public `Backends.section("delegation")` does
+  not expose it) and from the `worktree` keys of joined spawn results; when core
+  isolation is ON it WARNs and downgrades `branch → share` so two worktree
+  layers never nest. `branch` needs a persistent local checkout: on a
+  docker/ssh/modal terminal backend the request fails loud instead of silently
+  degrading.
+- **Shell commands.** Only in `branch`/`land`/`kill` paths, through the public
+  `terminal` tool (`git -C … rev-parse/worktree add/checkout/merge --abort/
+  worktree remove/branch -D/commit`), so Hermes approvals see them. No other
+  shell execution.
+- **Background process.** One asyncio task per activation for `@monitor`
+  (30 s tick, deterministic, no model calls), cancelled on unload; skipped when
+  no event loop is running.
+- **Network calls.** None by the plugin. Tool calls (`delegate_task`, `terminal`)
+  and model calls are Hermes's own.
+- **Reads outside plugin data.** `<profile>/config.yaml` — the
+  `delegation.worktree_isolation` boolean only (after `config_keys`
+  declaration). The optional Desktop backend reads the plugin's own
+  `plugin-data/hermes-swarm/swarm.db` read-only.
+- **Credentials.** None stored, read or transmitted by the plugin.
+- **Data at rest.** Board posts, briefs and events are plain text in
+  `swarm.db`; do not put secrets on the board. SQLite WAL/SHM files sit beside
+  it.
+- **Security scan caution `role_hijack` (`commands.py`).** The `/swarm <task>`
+  reply injects a coordinator turn containing the words "You are now the
+  COORDINATOR" plus protocol rules. That is the intended, user-initiated
+  coordinator turn; it is a prompt-level instruction, not a hidden side effect.
+- **Desktop pane (Phase 4).** Shipped opt-in as `desktop/plugin.js` +
+  `dashboard/plugin_api.py` (`GET /api/plugins/hermes-swarm/board`, read-only).
+  Verified: Node syntax check, `hermes plugins validate` desktop-surface check,
+  and the Python route invoked directly against a real `swarm.db` (swarms, posts,
+  roster, mentions). **Not verified:** loading/rendering inside the Electron
+  Desktop app — no Desktop runtime exists in the build environment. The pane is
+  optional and droppable without affecting the agent-side plugin.
+- **Name collisions.** Repo name collides with `bwotec/hermes-swarm` (catalog
+  key `swarm-board`); a future core `/swarm` command (#156407) would collide
+  with this plugin's command and in v1.1.1 makes activation raise
+  `Cannot register slash command /swarm` (`hermes_cli/plugin_sdk/activation.py`).
+  See [docs/prior-art-swarm-board.md](docs/prior-art-swarm-board.md).
+- **Prior art honesty (C6).** Worker/verifier board, resume-member, stall
+  detection, delegate_task runtime, per-member model rewrite and a Desktop pane
+  already exist in `swarm-board`(bwotec/hermes-swarm). Honest differences here:
+  built-in `/swarm` command set, deterministic `@monitor` nudge + wake,
+  permanent tombstone `kill`, hop-capped relays, per-worker `share|branch` +
+  conflict-safe `land`, mention/group routing state semantics, SDK-native
+  implementation. `swarm-board` is richer on board depth, routing and Desktop UI.
+
+## Differences from Google Antigravity `/swarm`
+
+| Antigravity `/swarm` | hermes-swarm | Why / status |
+|---|---|---|
+| `/swarm`, status/board/add/say/kill/stop in the product | Same command family as a Hermes plugin command | Implemented (`/swarm land` added for git branches) |
+| Coordinator splits work, workers get clean context + public brief | Same; briefs are composed and posted by the plugin | Prompt-level for the split itself |
+| Append-only board with monotonic `#seq`; public handoffs | Same, SQLite WAL board | Implemented |
+| Waiting workers sleep at zero token cost and wake on mention | Finished children are idle; a mention queues `delegate_task continue` | Background surfaces only; inline degrades (C3) |
+| Independent `@verifier` per 2–4 workers | Role `verifier`; protocol asks for one per 2–4 workers | Prompt-level, not enforced |
+| Deterministic `@monitor` stall nudge | asyncio watch posts `@monitor` + queues notify + best-effort inject | Implemented; no model calls |
+| Relay hop cap → escalate to coordinator | Mention routing hop cap (`loop_hop_cap`, default 3) | Implemented |
+| `kill` permanent tombstone; remove lands changes first | `killed` never revived; branch workers land before kill/stop | Implemented (land conflict aborts the kill) |
+| Worker worktree `share`/`branch`; `/swarm land` aborts on conflict | Same, via `git worktree` + `merge --abort` | Needs persistent local checkout (C1) |
+| Product-internal spawn/steer/stop | Hand-off to native `delegate_task` until #177386 lands | Public-SDK seam gap, disclosed |
+| Desktop/TUI rendering of the swarm | Minimal opt-in Desktop pane; TUI/CLI show the board through `/swarm board` | Desktop pane not runtime-verified here |
+
+## Settings (`config_schema`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `loop_hop_cap` | `3` | Max worker-to-worker relay hops before escalation to `@coordinator`. |
+| `max_live_members` | `8` | Cap on simultaneously live (active + waiting) members per swarm. |
+| `stall_minutes` | `10` | Quiet minutes before `@monitor` posts a stall nudge. |
+| `default_worktree` | `share` | Default workspace mode (`share`/`branch`) for new workers. |
+| `role_models` | `{}` | Per-role same-provider model pins, e.g. `{"verifier": "strong-model"}`. |
+| `board_page` | `30` | Default `/swarm board` and `swarm_read` page size. |
+| `monitor_enabled` | `true` | Run the deterministic `@monitor` watch. |
+
+Read through `services.settings.get(key)` (so `plugins.entries.hermes-swarm.settings`
+wins).
+
+## Development and verification
+
+```bash
+scripts/bootstrap.sh
+```
+
+builds a clean Hermes v1.1.1 runtime from the pinned commit
+`4f19896848cf7d09d934ec99c12f1c2e6c7de6ec` with `uv sync --frozen` (C8), then
+runs `hermes plugins manifest --check`, `hermes plugins validate . --require-sdk
+--install-deps` and the stdlib `unittest` suite. CI runs the same script.
+
+Manual run against an existing runtime:
+
+```bash
+PY=.venv/bin/python            # the Hermes v1.1.1 venv python
+PYTHONPATH=. "$PY" -m unittest discover -s tests -p 'test_*.py'
+.venv/bin/hermes plugins validate . --require-sdk --install-deps
+```
+
+## Docs
+
+- [docs/demo-transcript.md](docs/demo-transcript.md) — real fresh-profile v1.1.1 e2e run (2 workers + verifier, board dump, C5 proof).
+- [docs/c4-identity-evidence.md](docs/c4-identity-evidence.md) — identity keying + child session stability evidence.
+- [docs/surface-variance.md](docs/surface-variance.md) — C3 background vs inline observations.
+- [docs/seam-issues.md](docs/seam-issues.md) — C9 nested `delegate_task` seam gap and hand-off design.
+- [docs/prior-art-swarm-board.md](docs/prior-art-swarm-board.md) — C6 pinned feature diff vs `swarm-board`.
+- [docs/RESEARCH-BRIEF.md](docs/RESEARCH-BRIEF.md) — pre-implementation research brief (with the C10 errata noted inline).
+- `catalog/hermes-swarm.yaml.template` — catalog entry template for the publication card (pins the judged SHA).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
