@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from support import PKG, FakeSessions, FakeTools, services, worker_call
+from support import PKG, PLUGIN, FakeSessions, FakeTools, services, worker_call
 
 states = PKG.states
 routing = PKG.routing
@@ -258,6 +258,17 @@ class IdentityTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_prompt_section_renders_with_session(self):
+        prompt = PKG.prompt
+        text = prompt.render(None)
+        self.assertIn("COORDINATOR", text)
+        self.assertIn("prompt-level guidance", text)   # C7
+        self.assertIn("idle workers only", text)       # C7
+        self.assertIn("Quota:", text)
+        # the public section is a renderer that accepts the host's PromptSession positional
+        section = [s for s in PLUGIN.surfaces if type(s).__name__ == "SystemPromptSection"][0]
+        self.assertIs(section.content, prompt.render)
+
     def test_defaults_and_overrides(self):
         fs, _ = services(settings={"loop_hop_cap": 5, "default_worktree": "bogus", "role_models": {"verifier": "m2"}})
         s = Settings(fs.to_services())

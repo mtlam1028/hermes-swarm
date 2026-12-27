@@ -552,6 +552,70 @@ class C4IdentityFlowTests(FlowBase):
         self.assertEqual(self.handle.board.member(swarm_id, "parser")["child_session_id"], "child-1b")
 
 
+class SeamHandoffTests(FlowBase):
+    """C9: nested delegate_task is agent-loop-only (issue #177386); we hand off."""
+
+    REFUSAL = {"error": "delegate_task must be handled by the agent loop", "error_type": "tool_error"}
+
+    def test_dispatch_handoff_returns_delegate_args_and_keeps_members_live(self):
+        self.start_swarm("task")
+        self.fake.delegate_plan = [self.REFUSAL]
+        result = self.host.call_tool("swarm_dispatch", {"tasks": [
+            {"name": "alpha", "brief": "write a", "owns": "a.txt"},
+            {"name": "beta", "brief": "write b", "owns": "b.txt"},
+        ]})
+        self.assertIsInstance(result, dict, result)
+        self.assertEqual(result["mode"], "handoff")
+        self.assertIn("177386", result["seam_issue"])
+        call = result["delegate_task_call"]
+        self.assertEqual(len(call["tasks"]), 2)
+        goals = [t["goal"] for t in call["tasks"]]
+        self.assertTrue(goals[0].startswith("[swarm:"))
+        self.assertIn("@alpha]", goals[0])
+        self.assertIn("delegate_task", result["instruction"])
+        swarm_id = self.swarm()["id"]
+        for name in ("alpha", "beta"):
+            self.assertEqual(self.handle.board.member(swarm_id, name)["state"], states.ACTIVE)
+        events = [e["kind"] for e in self.handle.board.events(swarm_id)]
+        self.assertIn("seam:delegate_nested_unavailable", events)
+        self.assertTrue(any("handoff" in p["text"] for p in self.handle.board.posts(swarm_id)))
+        # The coordinator now calls delegate_task natively; the started hook binds the child.
+        self.bind_child(goals[0], "child-alpha", "sa-a")
+        member = self.handle.board.member(swarm_id, "alpha")
+        self.assertEqual(member["child_session_id"], "child-alpha")
+        self.assertEqual(member["state"], states.ACTIVE)
+
+    def test_relay_wake_handoff_issues_continue_action(self):
+        self.start_swarm("task")
+        _, goals = self.dispatch_two()
+        swarm_id = self.swarm()["id"]
+        self.bind_child(goals[0], "child-1", "sa-1")
+        self.finish_child("child-1")
+        self.host.call_tool("swarm_post", {"text": "@parser continue please"})
+        self.fake.delegate_plan = [self.REFUSAL]
+        result = self.host.call_tool("swarm_relay", {})
+        entry = [e for e in result["relayed"] if e["kind"] == "wake"][0]
+        self.assertEqual(entry["outcome"], "action_issued")
+        self.assertEqual(result["actions"][0]["args"]["action"], "continue")
+        self.assertEqual(result["actions"][0]["args"]["subagent_id"], "sa-1")
+        self.assertEqual(self.handle.board.member(swarm_id, "parser")["state"], states.WAITING)
+        # The hook moves it to ACTIVE only when the continued child really starts.
+        self.bind_child(goals[0], "child-1", "sa-1")
+        self.assertEqual(self.handle.board.member(swarm_id, "parser")["state"], states.ACTIVE)
+
+    def test_relay_spawn_handoff_from_add(self):
+        self.start_swarm("task")
+        self.host.run_command("swarm", "add helper do the thing")
+        self.fake.delegate_plan = [self.REFUSAL]
+        result = self.host.call_tool("swarm_relay", {})
+        entry = [e for e in result["relayed"] if e["kind"] == "spawn"][0]
+        self.assertEqual(entry["outcome"], "action_issued")
+        self.assertEqual(result["actions"][0]["tool"], "delegate_task")
+        goal = result["actions"][0]["args"]["tasks"][0]["goal"]
+        self.assertIn("@helper]", goal)
+        self.assertEqual(self.handle.board.member(self.swarm()["id"], "helper")["state"], states.ACTIVE)
+
+
 class MonitorFlowTests(FlowBase):
     def test_stall_nudge_posted_once_with_cooldown(self):
         self.open_host(settings={"stall_minutes": 5})

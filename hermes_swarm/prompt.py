@@ -11,6 +11,8 @@ C7 wording precision:
 
 from __future__ import annotations
 
+from hermes_sdk.surface import PromptSession
+
 COORDINATOR_PROMPT = """\
 ## hermes-swarm coordinator protocol
 
@@ -49,5 +51,7 @@ Rules:
 """
 
 
-def render() -> str:
+def render(session: PromptSession | None = None) -> str:
+    """System-prompt renderer; the host passes the PromptSession, unused here."""
+    del session
     return COORDINATOR_PROMPT

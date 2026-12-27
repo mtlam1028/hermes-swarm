@@ -42,6 +42,28 @@ def _runtime() -> rt.Runtime | None:
     return rt.try_runtime()
 
 
+# Public-SDK seam gap (issue NousResearch/hermes-agent#177386): delegate_task is in
+# tools/calls.py::_AGENT_LOOP_TOOLS, so a plugin's nested services.tools.call is
+# refused with this text. We degrade to a "handoff": the plugin prepares the exact
+# delegate_task arguments (markers intact) and the coordinator model calls the
+# native tool itself; the subagent hooks then bind the child. When a future Hermes
+# lets nested calls dispatch delegate_task, the same call succeeds and auto mode runs.
+SEAM_ISSUE = "https://github.com/NousResearch/hermes-agent/issues/177386"
+
+
+def is_agent_loop_refusal(error: str) -> bool:
+    return "must be handled by the agent loop" in (error or "")
+
+
+def handoff_instruction(tool: str = "delegate_task") -> str:
+    return (
+        f"Call the {tool} tool NOW with exactly the arguments in delegate_task_call "
+        "(keep every [swarm:<id> @<name>] marker at the start of its goal). This is the "
+        "plugin's documented hand-off: the public SDK has no programmatic delegate_task "
+        f"seam yet ({SEAM_ISSUE})."
+    )
+
+
 def _caller_key(ctx: ToolCall) -> str:
     return identity.conv_key(
         ctx.services, ctx.session_id, getattr(ctx, "conversation_id", None)
@@ -338,6 +360,23 @@ def swarm_dispatch(
     error = dispatch.result_error(payload)
     names = [item["name"] for item in planned]
     if error:
+        if is_agent_loop_refusal(error):
+            board.record_event(swarm_id, "seam:delegate_nested_unavailable", detail=error[:200])
+            board.post(
+                swarm_id, "coordinator",
+                f"handoff: call delegate_task for {len(names)} worker(s): "
+                + ", ".join(f"@{n}" for n in names),
+            )
+            return {
+                "swarm_id": swarm_id,
+                "mode": "handoff",
+                "workers": names,
+                "warnings": warnings,
+                "seam_gap": error,
+                "seam_issue": SEAM_ISSUE,
+                "delegate_task_call": dispatch.spawn_args(goals),
+                "instruction": handoff_instruction(),
+            }
         for name in names:
             board.set_member_state(swarm_id, name, states.STOPPED, f"spawn failed: {error[:120]}")
         board.record_event(swarm_id, "dispatch:failed", detail=error[:300])
@@ -584,6 +623,21 @@ def _relay_spawn(ctx: ToolCall, handle: rt.Runtime, swarm: dict, delivery: dict)
     payload = call_delegate(ctx, dispatch.spawn_args([{"goal": goal, "context": context}]))
     error = dispatch.result_error(payload)
     if error:
+        if is_agent_loop_refusal(error):
+            board.record_event(swarm_id, "seam:delegate_nested_unavailable", member=name, detail=error[:200])
+            board.delete_delivery(delivery["id"])
+            board.post(swarm_id, "coordinator", f"handoff: call delegate_task for @{name} via /swarm add")
+            call = dispatch.spawn_args([{"goal": goal, "context": context}])
+            result = {
+                "outcome": "action_issued",
+                "delegate_task_call": call,
+                "instruction": handoff_instruction(),
+            }
+            if wt_warning:
+                result["warning"] = wt_warning
+            if warning:
+                result["warning"] = (result.get("warning", "") + " " + warning).strip()
+            return result
         board.set_member_state(swarm_id, name, states.STOPPED, f"spawn failed: {error[:120]}")
         board.delete_delivery(delivery["id"])
         board.record_event(swarm_id, "relay:spawn_failed", member=name, detail=error[:300])
@@ -636,6 +690,15 @@ def _relay_control(ctx: ToolCall, handle: rt.Runtime, swarm: dict, delivery: dic
         error = dispatch.result_error(payload)
         if error:
             board.delete_delivery(delivery["id"])
+            if is_agent_loop_refusal(error):
+                board.record_event(swarm_id, "seam:delegate_nested_unavailable", member=target, detail=error[:200])
+                board.record_event(swarm_id, "relay:action_issued", member=target,
+                                   detail=f"continue post #{delivery.get('post_seq')}")
+                return {
+                    "outcome": "action_issued",
+                    "delegate_task_call": dispatch.continue_args(subagent_id, message),
+                    "instruction": handoff_instruction(),
+                }
             board.record_event(swarm_id, "relay:continue_failed", member=target, detail=error[:300])
             return {"outcome": "error", "detail": error}
         board.set_member_state(swarm_id, target, states.ACTIVE, "wake (delegate_task continue)")
@@ -651,6 +714,15 @@ def _relay_control(ctx: ToolCall, handle: rt.Runtime, swarm: dict, delivery: dic
         error = dispatch.result_error(payload)
         board.delete_delivery(delivery["id"])
         if error:
+            if is_agent_loop_refusal(error):
+                board.record_event(swarm_id, "seam:delegate_nested_unavailable", member=target, detail=error[:200])
+                board.record_event(swarm_id, "relay:action_issued", member=target,
+                                   detail=f"steer post #{delivery.get('post_seq')}")
+                return {
+                    "outcome": "action_issued",
+                    "delegate_task_call": dispatch.steer_args(subagent_id, text),
+                    "instruction": handoff_instruction(),
+                }
             board.record_event(swarm_id, "relay:steer_failed", member=target, detail=error[:300])
             return {"outcome": "error", "detail": error}
         board.record_event(swarm_id, "relay:steer", member=target,
@@ -664,6 +736,14 @@ def _relay_control(ctx: ToolCall, handle: rt.Runtime, swarm: dict, delivery: dic
     if member["state"] in (states.ACTIVE, states.WAITING):
         board.set_member_state(swarm_id, target, states.STOPPED, "stop requested")
     handle.pin(member.get("child_session_id") or "", "")
+    if error and is_agent_loop_refusal(error):
+        board.record_event(swarm_id, "seam:delegate_nested_unavailable", member=target, detail=error[:200])
+        board.record_event(swarm_id, "relay:action_issued", member=target, detail="stop")
+        return {
+            "outcome": "action_issued",
+            "delegate_task_call": dispatch.stop_args(subagent_id),
+            "instruction": handoff_instruction(),
+        }
     board.record_event(swarm_id, "relay:stop", member=target,
                        detail=f"status={payload.get('status')} error={error[:120] if error else ''}")
     return {"outcome": "stopped" if not error else "error", "detail": error}
@@ -729,7 +809,17 @@ def swarm_relay(ctx: ToolCall) -> dict | ToolError:
             entry.update(outcome="error", detail=f"{type(exc).__name__}: {exc}")
         results.append(entry)
     remaining = len(board.pending_deliveries(swarm_id))
-    return {"swarm_id": swarm_id, "relayed": results, "remaining": remaining}
+    actions = [
+        {"for": entry["target"], "tool": "delegate_task", "args": entry["delegate_task_call"]}
+        for entry in results
+        if isinstance(entry.get("delegate_task_call"), dict)
+    ]
+    out = {"swarm_id": swarm_id, "relayed": results, "remaining": remaining}
+    if actions:
+        out["actions"] = actions
+        out["instruction"] = handoff_instruction()
+        out["seam_issue"] = SEAM_ISSUE
+    return out
 
 
 # ---------------------------------------------------------------------------
