@@ -62,4 +62,12 @@ echo "==> hermes plugins validate . --require-sdk --install-deps"
 echo "==> offline unit suite"
 PYTHONPATH="$REPO_ROOT" "$PY" -m unittest discover -s "$REPO_ROOT/tests" -p 'test_*.py' -v
 
+echo "==> desktop plugin contract load test (Node ESM, stubbed SDK)"
+if command -v node >/dev/null 2>&1; then
+  node "$REPO_ROOT/tests-js/desktop_plugin.test.mjs"
+else
+  echo "bootstrap: node is required for the desktop plugin contract test" >&2
+  exit 1
+fi
+
 echo "==> bootstrap OK (runtime: $RUNTIME_DIR, sha: $HERMES_SHA)"

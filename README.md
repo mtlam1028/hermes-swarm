@@ -190,11 +190,16 @@ boundary, finish with a final report mentioning `@coordinator`.
   coordinator turn; it is a prompt-level instruction, not a hidden side effect.
 - **Desktop pane (Phase 4).** Shipped opt-in as `desktop/plugin.js` +
   `dashboard/plugin_api.py` (`GET /api/plugins/hermes-swarm/board`, read-only).
-  Verified: Node syntax check, `hermes plugins validate` desktop-surface check,
-  and the Python route invoked directly against a real `swarm.db` (swarms, posts,
-  roster, mentions). **Not verified:** loading/rendering inside the Electron
-  Desktop app — no Desktop runtime exists in the build environment. The pane is
-  optional and droppable without affecting the agent-side plugin.
+  Verified: Node ESM contract load test with stubbed SDK packages
+  (`tests-js/desktop_plugin.test.mjs` — imports the committed bytes, calls
+  `register(ctx)`, asserts the `panes` contribution, placement and rendered
+  element), `hermes plugins validate` desktop-surface check, and the Python route
+  invoked directly against a real `swarm.db` (swarms, posts, roster, mentions).
+  **Not verified:** rendering inside the Electron Desktop app — no Desktop
+  runtime exists in the build environment. **Drop decision:** the pane is
+  optional and droppable — deleting `desktop/` and `dashboard/` leaves the
+  agent-side plugin fully functional and the catalog capabilities unchanged
+  (neither is in `provides_*`).
 - **Name collisions.** Repo name collides with `bwotec/hermes-swarm` (catalog
   key `swarm-board`); a future core `/swarm` command (#156407) would collide
   with this plugin's command and in v1.1.1 makes activation raise
