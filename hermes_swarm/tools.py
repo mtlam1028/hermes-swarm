@@ -70,11 +70,27 @@ def _caller_key(ctx: ToolCall) -> str:
     )
 
 
-def find_swarm_for_coordinator(ctx: ToolCall, handle: rt.Runtime) -> dict | None:
+def _is_delegated_child(ctx: ToolCall) -> bool:
+    """Whether this tool call runs inside a delegate_task child agent."""
+    try:
+        return bool(ctx.session.in_delegated_child())
+    except Exception:
+        return False
+
+
+def find_swarm_for_coordinator(
+    ctx: ToolCall, handle: rt.Runtime, *, include_stopped: bool = False
+) -> dict | None:
+    # A delegated child inherits its parent's conversation_id, but it is never the
+    # coordinator: only a top-level chat may dispatch/relay/administer the swarm.
+    if _is_delegated_child(ctx):
+        return None
     key = _caller_key(ctx)
-    swarm = handle.board.swarm_by_conv(key)
+    swarm = handle.board.swarm_by_conv(key, include_stopped=include_stopped)
     if swarm is None:
-        swarm = handle.board.swarm_by_coordinator_session(ctx.session_id)
+        swarm = handle.board.swarm_by_coordinator_session(
+            ctx.session_id, include_stopped=include_stopped
+        )
     return swarm
 
 
@@ -174,13 +190,26 @@ def _bind_spawn_result(
 ) -> None:
     """Bind subagent ids from a delegate_task response when hooks could not (fallback)."""
     board = handle.board
+
+    def _bind(name: str, subagent_id: str) -> None:
+        member = board.member(swarm_id, name)
+        if not member or member.get("subagent_id"):
+            return
+        board.bind_child(swarm_id, name, subagent_id=subagent_id)
+        # Race guard: if /swarm stop or kill retired the member while the spawn
+        # call was in flight, the newly bound child still has to be stopped.
+        if member["state"] in (states.STOPPED, states.KILLED):
+            pending = board.pending_deliveries(swarm_id)
+            if not any(d["kind"] == "stop" and d["target"] == name for d in pending):
+                board.queue_delivery(swarm_id, name, "stop", payload="stop: bound after stop/kill")
+                board.record_event(swarm_id, "relay:stop_after_bind", member=name,
+                                   detail=f"state={member['state']}")
+
     ids = payload.get("subagent_ids")
     if isinstance(ids, list):
         for index, name in enumerate(names):
             if index < len(ids) and isinstance(ids[index], str) and ids[index]:
-                member = board.member(swarm_id, name)
-                if member and not member.get("subagent_id"):
-                    board.bind_child(swarm_id, name, subagent_id=ids[index])
+                _bind(name, ids[index])
     results = payload.get("results")
     if isinstance(results, list):
         for entry in results:
@@ -188,9 +217,8 @@ def _bind_spawn_result(
                 continue
             idx = entry.get("task_index")
             if isinstance(idx, int) and 0 <= idx < len(names):
-                member = board.member(swarm_id, names[idx])
-                if member and entry.get("subagent_id") and not member.get("subagent_id"):
-                    board.bind_child(swarm_id, names[idx], subagent_id=str(entry["subagent_id"]))
+                if entry.get("subagent_id"):
+                    _bind(names[idx], str(entry["subagent_id"]))
 
 
 def post_to_board(
@@ -332,6 +360,8 @@ def swarm_dispatch(
             warnings.append(wt_warning)
         if mode == "branch" and not path:
             mode = "share"
+            board.set_worktree(swarm_id, task.name, path="", branch="",
+                               mode="share", base_branch="")
         if path:
             board.set_worktree(swarm_id, task.name, path=path, branch=branch, mode=mode,
                                base_branch=base_branch)
@@ -394,12 +424,26 @@ def swarm_dispatch(
             "core worktrees (hermes-subagent/<id>). Plugin worktree mode is share."
         )
 
-    board.post(
-        swarm_id, "coordinator",
-        f"dispatched {len(names)} worker(s): " + ", ".join(f"@{n}" for n in names)
-        + f" (mode={mode})",
-    )
-    board.record_event(swarm_id, "dispatch:ok", detail=f"mode={mode} names={','.join(names)}")
+    # Race guard: /swarm stop or kill may have run while delegate_task was in flight.
+    swarm_now = board.swarm(swarm_id)
+    stopped_during = swarm_now is not None and swarm_now["status"] != "running"
+    if stopped_during:
+        for name in names:
+            member = board.member(swarm_id, name)
+            if member and states.is_live(member["state"]):
+                board.set_member_state(swarm_id, name, states.STOPPED,
+                                       "swarm stopped while dispatch was in flight")
+                if member.get("subagent_id"):
+                    board.queue_delivery(swarm_id, name, "stop", payload="swarm stopped during dispatch")
+        board.record_event(swarm_id, "dispatch:stopped_race", detail=",".join(names))
+        warnings.append("swarm was stopped while dispatch was in flight; workers retired")
+    else:
+        board.post(
+            swarm_id, "coordinator",
+            f"dispatched {len(names)} worker(s): " + ", ".join(f"@{n}" for n in names)
+            + f" (mode={mode})",
+        )
+        board.record_event(swarm_id, "dispatch:ok", detail=f"mode={mode} names={','.join(names)}")
     return {
         "swarm_id": swarm_id,
         "mode": mode,
@@ -552,6 +596,9 @@ def _land_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, member: dict) -
     if path:
         for command in worktree.remove_worktree_commands(cwd=cwd, path=path, branch=branch):
             run_terminal(ctx, command)
+    # The branch is gone after a successful land: clear the row so a second land
+    # is a clean no-op instead of merging a deleted branch as a fake conflict.
+    board.set_worktree(swarm_id, name, path="", branch="", mode="share", base_branch="")
     board.record_event(swarm_id, "land:ok", member=name, detail=f"{branch} -> {base}")
     return {"outcome": "landed", "detail": f"{branch} merged into {base}"}
 
@@ -609,6 +656,7 @@ def _relay_spawn(ctx: ToolCall, handle: rt.Runtime, swarm: dict, delivery: dict)
     path, branch, base_branch, wt_warning = _setup_worktree(ctx, handle, swarm_id, name, mode, cwd)
     if mode == "branch" and not path:
         mode = "share"
+        board.set_worktree(swarm_id, name, path="", branch="", mode="share", base_branch="")
     if path:
         board.set_worktree(swarm_id, name, path=path, branch=branch, mode=mode, base_branch=base_branch)
     goal = dispatch.worker_goal(
@@ -681,10 +729,12 @@ def _relay_control(ctx: ToolCall, handle: rt.Runtime, swarm: dict, delivery: dic
 
     if kind == "wake":
         text = delivery.get("payload") or ""
+        post_seq = int(delivery.get("post_seq") or 0)
+        source = board.post_by_seq(post_seq) if post_seq else None
         board_tail = dispatch.format_board(board.posts(swarm_id, limit=10))
         message = dispatch.wake_message(
-            name=target, post_seq=int(delivery.get("post_seq") or 0),
-            author=member.get("author") or "board", text=text, board_tail=board_tail,
+            name=target, post_seq=post_seq,
+            author=(source or {}).get("author") or "board", text=text, board_tail=board_tail,
         )
         payload = call_delegate(ctx, dispatch.continue_args(subagent_id, message))
         error = dispatch.result_error(payload)
@@ -761,7 +811,8 @@ def swarm_relay(ctx: ToolCall) -> dict | ToolError:
     handle = _runtime()
     if handle is None:
         return ToolError("hermes-swarm runtime is not initialised", {"reason": "no_runtime"})
-    swarm = find_swarm_for_coordinator(ctx, handle)
+    # Relay still drains queued stop/land deliveries after /swarm stop retired the swarm.
+    swarm = find_swarm_for_coordinator(ctx, handle, include_stopped=True)
     if swarm is None:
         return ToolError(
             "No active swarm in this conversation. Start one with /swarm <task>.",
@@ -793,7 +844,16 @@ def swarm_relay(ctx: ToolCall) -> dict | ToolError:
                     board.delete_delivery(delivery["id"])
             elif kind == "kill":
                 name = delivery["target"]
-                entry.update(_kill_member(ctx, handle, swarm, name))
+                if name == "all":
+                    killed = []
+                    for member in board.members(swarm_id):
+                        if member["state"] == states.KILLED:
+                            killed.append({"name": member["name"], "outcome": "already_killed"})
+                            continue
+                        killed.append({"name": member["name"], **_kill_member(ctx, handle, swarm, member["name"])})
+                    entry.update(outcome="killed_all", results=killed)
+                else:
+                    entry.update(_kill_member(ctx, handle, swarm, name))
                 board.delete_delivery(delivery["id"])
             elif kind == "model":
                 spec = json.loads(delivery["payload"] or "{}")
@@ -831,8 +891,8 @@ def _set_model(handle: rt.Runtime, swarm_id: str, name: str, model: str) -> dict
     member = board.member(swarm_id, name)
     if member is None:
         return {"outcome": "error", "detail": f"no member @{name}"}
-    if member["state"] == states.KILLED:
-        return _guard(handle, swarm_id, name, "model", states.KILLED)
+    if not states.is_live(member["state"]):
+        return _guard(handle, swarm_id, name, "model", member["state"])
     board.set_model_pin(swarm_id, name, model)
     child_session = member.get("child_session_id") or ""
     if child_session:
@@ -883,7 +943,8 @@ def swarm_admin(
     handle = _runtime()
     if handle is None:
         return ToolError("hermes-swarm runtime is not initialised", {"reason": "no_runtime"})
-    swarm = find_swarm_for_coordinator(ctx, handle)
+    # Admin can still inspect / land a stopped swarm's unlanded branch worktrees.
+    swarm = find_swarm_for_coordinator(ctx, handle, include_stopped=True)
     if swarm is None:
         return ToolError(
             "No active swarm in this conversation. Start one with /swarm <task>.",

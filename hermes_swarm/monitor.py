@@ -60,37 +60,38 @@ async def monitor_loop() -> None:
 
 def check_swarms(handle: rt.Runtime, *, now: float | None = None) -> int:
     """Run one deterministic pass; returns the number of nudges posted."""
-    now = time.time() if now is None else now
-    stall_seconds = handle.settings.stall_minutes * 60.0
-    board = handle.board
-    posted = 0
-    for swarm in board.running_swarms():
-        swarm_id = swarm["id"]
-        live = board.live_members(swarm_id)
-        last = board.last_post_at(swarm_id)
-        if not stall_detected(
-            last_activity=last, now=now, stall_seconds=stall_seconds,
-            live_members=live, swarm_status=swarm["status"],
-        ):
-            continue
-        last_nudge = handle.last_nudge.get(swarm_id, 0.0)
-        if now - last_nudge < NUDGE_COOLDOWN_SECONDS:
-            continue
-        handle.last_nudge[swarm_id] = now
-        quiet_minutes = (now - (last or now)) / 60.0
-        seq = board.post(
-            swarm_id, "monitor", monitor_text(swarm_id, quiet_minutes),
-            mentions=["coordinator"],
-        )
-        board.record_event(swarm_id, "monitor:nudge", member="monitor", detail=f"post #{seq}")
-        board.queue_delivery(
-            swarm_id, "coordinator", "notify",
-            payload=f"stall nudge #{seq}", post_seq=seq,
-        )
-        handle.notify_coordinator(
-            swarm_id,
-            f"[hermes-swarm] @monitor posted stall nudge #{seq} for swarm "
-            f"{swarm_id}. Call swarm_read then swarm_relay to resume work.",
-        )
-        posted += 1
-    return posted
+    with handle.monitor_lock:
+        now = time.time() if now is None else now
+        stall_seconds = handle.settings.stall_minutes * 60.0
+        board = handle.board
+        posted = 0
+        for swarm in board.running_swarms():
+            swarm_id = swarm["id"]
+            live = board.live_members(swarm_id)
+            last = board.last_post_at(swarm_id)
+            if not stall_detected(
+                last_activity=last, now=now, stall_seconds=stall_seconds,
+                live_members=live, swarm_status=swarm["status"],
+            ):
+                continue
+            last_nudge = handle.last_nudge.get(swarm_id, 0.0)
+            if now - last_nudge < NUDGE_COOLDOWN_SECONDS:
+                continue
+            handle.last_nudge[swarm_id] = now
+            quiet_minutes = (now - (last or now)) / 60.0
+            seq = board.post(
+                swarm_id, "monitor", monitor_text(swarm_id, quiet_minutes),
+                mentions=["coordinator"],
+            )
+            board.record_event(swarm_id, "monitor:nudge", member="monitor", detail=f"post #{seq}")
+            board.queue_delivery(
+                swarm_id, "coordinator", "notify",
+                payload=f"stall nudge #{seq}", post_seq=seq,
+            )
+            handle.notify_coordinator(
+                swarm_id,
+                f"[hermes-swarm] @monitor posted stall nudge #{seq} for swarm "
+                f"{swarm_id}. Call swarm_read then swarm_relay to resume work.",
+            )
+            posted += 1
+        return posted

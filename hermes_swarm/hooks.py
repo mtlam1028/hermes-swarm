@@ -50,12 +50,34 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
         return  # not a swarm child
     swarm_id, name = match
     board = handle.board
+    swarm = board.swarm(swarm_id)
+    if swarm is None:
+        board.record_event(swarm_id, "hook:unknown_swarm", member=name,
+                           detail=str(event.child_subagent_id or ""))
+        return
     member = board.member(swarm_id, name)
     if member is None:
         board.record_event(swarm_id, "hook:unknown_member", member=name,
                            detail=str(event.child_subagent_id or ""))
         return
     child_session = str(event.child_session_id or "")
+    # Parent scope: a marker in some other conversation's delegate_task goal must
+    # never bind this swarm's member (forged marker / prompt injection).
+    parent = str(event.parent_session_id or "")
+    if parent:
+        parent_conv = identity.conv_key(ctx.services, parent)
+        if parent != swarm["session_id"] and parent_conv != swarm["conv_key"]:
+            board.record_event(swarm_id, "guard:foreign_parent", member=name,
+                               detail=f"parent={parent}")
+            return
+    # A child session already bound to a different member must not be cross-bound.
+    if child_session:
+        existing = board.member_by_child_session(child_session)
+        if existing is not None and (existing["swarm_id"] != swarm_id
+                                     or existing["name"] != name):
+            board.record_event(swarm_id, "guard:cross_bind", member=name,
+                               detail=f"{child_session} already bound to @{existing['name']}")
+            return
     child_conv = identity.conv_key(ctx.services, child_session) if child_session else ""
     subagent_id = str(event.child_subagent_id or "")
     old = member.get("child_session_id") or ""
@@ -66,19 +88,27 @@ def on_subagent_started(ctx: HookContext, event: ChildRequested) -> None:
         board.record_event(swarm_id, "guard:start_on_killed", member=name,
                            detail="hook saw a killed member start; tombstone kept")
         return
+    if state == states.STOPPED:
+        # A continued child of a retired member: record the guard, do not bind/revive.
+        board.record_event(swarm_id, dispatch.guard_kind("continue", states.STOPPED),
+                           member=name, detail="child started for a stopped member")
+        return
     board.bind_child(
         swarm_id, name, subagent_id=subagent_id,
         child_session_id=child_session or old,
         child_conv_key=child_conv or (member.get("child_conv_key") or ""),
     )
     if state == states.WAITING:
-        board.set_member_state(swarm_id, name, states.ACTIVE, "subagent_start (continue wake)")
+        try:
+            board.set_member_state(swarm_id, name, states.ACTIVE, "subagent_start (continue wake)")
+        except states.IllegalTransition:
+            # Raced with a stop/kill between read and transition: keep terminal state.
+            now_state = board.member(swarm_id, name)["state"]
+            board.record_event(swarm_id, dispatch.guard_kind("continue", now_state),
+                               member=name, detail="start hook raced a state change")
+            return
     elif state == states.ACTIVE:
         board.record_event(swarm_id, "child:started", member=name, detail=subagent_id)
-    elif state == states.STOPPED:
-        # A continued child of a retired member: record the guard, do not revive.
-        board.record_event(swarm_id, dispatch.guard_kind("continue", states.STOPPED),
-                           member=name, detail="child started for a stopped member")
     pin = member.get("model_pin") or ""
     if pin and child_session:
         handle.pin(child_session, pin)
@@ -107,7 +137,13 @@ def on_subagent_stopped(ctx: HookContext, event: ChildFinished) -> None:
     swarm_id, name = member["swarm_id"], member["name"]
     state = member["state"]
     if state == states.ACTIVE:
-        board.set_member_state(swarm_id, name, states.WAITING, "subagent_stop (finished child)")
+        try:
+            board.set_member_state(swarm_id, name, states.WAITING, "subagent_stop (finished child)")
+        except states.IllegalTransition:
+            # A concurrent kill/stop won the race; never overwrite a terminal state.
+            now_state = board.member(swarm_id, name)["state"]
+            board.record_event(swarm_id, f"guard:finish_on_{now_state}", member=name,
+                               detail="subagent_stop raced a state change")
     elif state in (states.WAITING,):
         board.record_event(swarm_id, "child:finished_again", member=name)
     else:

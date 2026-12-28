@@ -7,12 +7,19 @@ from dataclasses import dataclass
 
 MENTION_RE = re.compile(r"(?<![\w.-])@([a-zA-Z0-9_-]+)")
 
+# False-positive shields: a mention inside a fenced block, an inline code span or
+# a URL is quoted text, not an address. Without masking, a worker's report that
+# quotes `@all` in a code sample wakes every member of the swarm.
+CODE_FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
 COORDINATOR = "coordinator"
 ALL = "all"
 USER = "user"
 
 # A member name is a short slug. Pools are named @fix-1..@fix-4 and share grp="fix".
-MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 RESERVED_NAMES = frozenset({COORDINATOR, ALL, USER, "monitor"})
 
 
@@ -25,10 +32,17 @@ class Route:
     hop_depth: int       # worker->worker relay depth this delivery would carry
 
 
+def _addressable_text(text: str) -> str:
+    """Post text with quoted/code/URL spans blanked out (same length, so offsets stay)."""
+    masked = CODE_FENCE_RE.sub(lambda m: " " * len(m.group(0)), text or "")
+    masked = CODE_SPAN_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    return URL_RE.sub(lambda m: " " * len(m.group(0)), masked)
+
+
 def parse_mentions(text: str) -> list[str]:
     """Raw @tokens in order of appearance, deduplicated, case preserved."""
     seen: list[str] = []
-    for match in MENTION_RE.finditer(text or ""):
+    for match in MENTION_RE.finditer(_addressable_text(text or "")):
         token = match.group(1)
         if token not in seen:
             seen.append(token)
@@ -65,7 +79,12 @@ def route_post(
     by_name = {m["name"]: m for m in members}
     routes: list[Route] = []
     unknown: list[str] = []
-    author_is_worker = author in by_name and by_name[author]["role"] != "coordinator"
+    author_member = by_name.get(author)
+    author_is_worker = author_member is not None and author_member["role"] != "coordinator"
+    if author_member is not None and author_member["state"] in ("killed", "stopped"):
+        # Tombstone/retired authors are data only: a killed member must never
+        # wake or steer a live worker (its conversation is over).
+        return [], []
 
     for token in parse_mentions(text):
         if token == COORDINATOR:

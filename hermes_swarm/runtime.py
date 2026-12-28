@@ -6,10 +6,12 @@ module. Nothing here imports Hermes internals; services arrive from the SDK.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import states
 from .board import Board
 from .settings import Settings
 
@@ -85,6 +87,8 @@ class Runtime:
     coordinator_sessions: dict[str, Any] = field(default_factory=dict)
     # C1: core worktree_isolation detected (cached once per activation)
     core_worktree_isolation: bool | None = None
+    # serialize deterministic monitor passes so two activations/tasks never double-nudge
+    monitor_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def pin(self, session_id: str, model: str) -> None:
         if not session_id:
@@ -123,11 +127,35 @@ class Runtime:
 _RUNTIME: Runtime | None = None
 
 
+def _recover_after_restart(board: Board) -> int:
+    """Retire in-flight ACTIVE members left behind by a process/gateway restart.
+
+    Subagent processes do not survive a host restart; keeping such rows ACTIVE
+    would block the live cap and silence the stall monitor with a phantom child.
+    """
+    retired = 0
+    for swarm in board.running_swarms():
+        for member in board.members(swarm["id"]):
+            if member["state"] != states.ACTIVE:
+                continue
+            board.set_member_state(
+                swarm["id"], member["name"], states.STOPPED,
+                "recovery: active child lost across restart",
+            )
+            board.record_event(
+                swarm["id"], "recovery:orphaned_active", member=member["name"],
+                detail=f"subagent={member.get('subagent_id') or ''} session={member.get('child_session_id') or ''}",
+            )
+            retired += 1
+    return retired
+
+
 def init_runtime(services: Any, plugin_id: str = "hermes-swarm") -> Runtime:
     global _RUNTIME
     data_dir = Path(services.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     board = Board(data_dir / "swarm.db")
+    _recover_after_restart(board)
     _RUNTIME = Runtime(
         services=services,
         board=board,

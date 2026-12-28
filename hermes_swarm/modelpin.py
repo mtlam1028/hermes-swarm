@@ -16,6 +16,7 @@ from __future__ import annotations
 from hermes_sdk.middleware import MiddlewareContext, ModelRequest, ReplaceRequest
 
 from . import runtime as rt
+from . import states
 
 
 def pin_for_session(session_id: str) -> str:
@@ -25,7 +26,9 @@ def pin_for_session(session_id: str) -> str:
     if session_id in handle.pins:
         return handle.pins[session_id]
     member = handle.board.member_by_child_session(session_id)
-    if member and member.get("model_pin"):
+    # A retired/tombstoned member's child session is no longer pinned: kill and
+    # stop clear the effective pin even though the board row keeps the history.
+    if member and states.is_live(member["state"]) and member.get("model_pin"):
         return str(member["model_pin"])
     return ""
 

@@ -28,6 +28,8 @@ import shlex
 from dataclasses import dataclass
 
 WORKTREE_DIR = ".swarm-worktrees"
+SWARM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+MEMBER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,10 @@ def plan_worktree(*, mode: str, cwd: str, swarm_id: str, member: str) -> Worktre
         return WorktreePlan("share", "", "", [])
     if mode != "branch":
         raise ValueError(f"unknown worktree mode: {mode!r}")
+    if not SWARM_ID_RE.match(swarm_id or ""):
+        raise ValueError(f"unsafe swarm id for worktree path: {swarm_id!r}")
+    if not MEMBER_NAME_RE.match(member or ""):
+        raise ValueError(f"unsafe member name for worktree path: {member!r}")
     branch = branch_name(swarm_id, member)
     path = f"{cwd.rstrip('/')}/{WORKTREE_DIR}/{swarm_id}-{member}"
     commands = [

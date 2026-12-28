@@ -16,6 +16,7 @@ from hermes_sdk import CommandContext
 
 from . import dispatch, identity, modelpin, prompt, routing, runtime as rt, states
 from . import tools as T
+from .board import SwarmExists
 
 USAGE = (
     "Usage: /swarm <task> | /swarm status | /swarm board [N] | "
@@ -61,11 +62,13 @@ def _inject(ctx: CommandContext, text: str) -> bool:
         return False
 
 
-def _get_swarm(ctx: CommandContext, handle: rt.Runtime) -> dict | None:
+def _get_swarm(ctx: CommandContext, handle: rt.Runtime, *, include_stopped: bool = False) -> dict | None:
     key = identity.conv_key(ctx.services, ctx.session_id, None, ctx.session_key)
-    swarm = handle.board.swarm_by_conv(key)
+    swarm = handle.board.swarm_by_conv(key, include_stopped=include_stopped)
     if swarm is None:
-        swarm = handle.board.swarm_by_coordinator_session(ctx.session_id)
+        swarm = handle.board.swarm_by_coordinator_session(
+            ctx.session_id, include_stopped=include_stopped
+        )
     return swarm
 
 
@@ -77,11 +80,21 @@ def _start(ctx: CommandContext, handle: rt.Runtime, task: str) -> str:
             f"A swarm is already active here ({swarm['id']}). Use /swarm add to queue a worker, "
             "or /swarm stop before starting another."
         )
+    if not (task or "").strip():
+        # `/swarm ""` must not create a swarm with an empty task (it would then block
+        # the real `/swarm <task>` behind "already active").
+        return USAGE
     cwd = ctx.session.cwd or ""
-    swarm = handle.board.create_swarm(
-        conv_key=key, session_id=ctx.session_id, session_key=ctx.session_key,
-        task=task.strip(), cwd=cwd,
-    )
+    try:
+        swarm = handle.board.create_swarm(
+            conv_key=key, session_id=ctx.session_id, session_key=ctx.session_key,
+            task=task.strip(), cwd=cwd,
+        )
+    except SwarmExists as exc:
+        return (
+            f"A swarm is already active here ({exc.swarm_id}). Use /swarm add to queue a worker, "
+            "or /swarm stop before starting another."
+        )
     handle.remember_coordinator(swarm["id"], ctx.session)
     handle.board.post(swarm["id"], "user", task.strip(), mentions=[])
     handle.board.record_event(swarm["id"], "swarm:started", detail=key[:24])
@@ -115,16 +128,16 @@ def _cmd_add(ctx: CommandContext, handle: rt.Runtime, swarm: dict, parts: list[s
     i = 1
     while i < len(parts):
         token = parts[i]
-        if token == "--model" and i + 1 < len(parts):
-            model = parts[i + 1]
-            i += 2
-            continue
-        if token == "--worktree" and i + 1 < len(parts):
-            worktree = parts[i + 1]
-            i += 2
-            continue
-        if token == "--role" and i + 1 < len(parts):
-            role = parts[i + 1]
+        if token in ("--model", "--worktree", "--role"):
+            if i + 1 >= len(parts):
+                return f"Missing value for {token}. Usage: /swarm add <name> [--model M] [--worktree share|branch] <brief>"
+            value = parts[i + 1]
+            if token == "--model":
+                model = value
+            elif token == "--worktree":
+                worktree = value
+            else:
+                role = value
             i += 2
             continue
         brief_parts.append(token)
@@ -214,6 +227,23 @@ def _cmd_kill(ctx: CommandContext, handle: rt.Runtime, swarm: dict, parts: list[
     swarm_id = swarm["id"]
     if target != "all" and handle.board.member(swarm_id, target) is None:
         return f"No member @{target} in swarm {swarm_id}."
+    if target == "all":
+        targets = [m["name"] for m in handle.board.members(swarm_id)
+                   if m["state"] != states.KILLED]
+        if not targets:
+            return f"No live members to kill in swarm {swarm_id}."
+        ids = [handle.board.queue_delivery(swarm_id, name, "kill", payload="kill")
+               for name in targets]
+        handle.remember_coordinator(swarm_id, ctx.session)
+        injected = _inject(
+            ctx,
+            f"[hermes-swarm] /swarm kill all queued {len(ids)} deliveries. "
+            "Call swarm_relay now: branches land first, conflicts abort, then tombstones.",
+        )
+        return (
+            f"Queued kill of {len(targets)} member(s) (deliveries {', '.join('#' + str(i) for i in ids)}). "
+            f"Tombstones are permanent. Coordinator turn {'queued' if injected else 'NOT queued'}."
+        )
     delivery_id = handle.board.queue_delivery(swarm_id, target, "kill", payload="kill")
     handle.remember_coordinator(swarm_id, ctx.session)
     injected = _inject(
@@ -291,7 +321,7 @@ def handle_swarm(ctx: CommandContext, raw_args: str) -> str:
         head = parts[0]
         if head not in _SUBCOMMANDS:
             return _start(ctx, handle, " ".join(parts))
-        swarm = _get_swarm(ctx, handle)
+        swarm = _get_swarm(ctx, handle, include_stopped=head in ("status", "board", "land"))
         if head == "status":
             if swarm is None:
                 return "No active swarm in this conversation. Start one with /swarm <task>."

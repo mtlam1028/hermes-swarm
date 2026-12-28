@@ -21,8 +21,8 @@ SCHEMA_VERSION = 1
 # SQL statements executed in one transaction, then meta.schema_version is bumped.
 MIGRATIONS: list[list[str]] = [
     [
-        """CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
-        """CREATE TABLE swarms (
+        """CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS swarms (
             id TEXT PRIMARY KEY,
             conv_key TEXT NOT NULL DEFAULT '',
             session_id TEXT NOT NULL DEFAULT '',
@@ -33,7 +33,7 @@ MIGRATIONS: list[list[str]] = [
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL
         )""",
-        """CREATE TABLE members (
+        """CREATE TABLE IF NOT EXISTS members (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             swarm_id TEXT NOT NULL REFERENCES swarms(id),
             name TEXT NOT NULL,
@@ -57,7 +57,7 @@ MIGRATIONS: list[list[str]] = [
             updated_at REAL NOT NULL,
             UNIQUE (swarm_id, name)
         )""",
-        """CREATE TABLE posts (
+        """CREATE TABLE IF NOT EXISTS posts (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             swarm_id TEXT NOT NULL REFERENCES swarms(id),
             author TEXT NOT NULL,
@@ -66,7 +66,7 @@ MIGRATIONS: list[list[str]] = [
             hop_depth INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL
         )""",
-        """CREATE TABLE deliveries (
+        """CREATE TABLE IF NOT EXISTS deliveries (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             swarm_id TEXT NOT NULL REFERENCES swarms(id),
             target TEXT NOT NULL,
@@ -76,7 +76,7 @@ MIGRATIONS: list[list[str]] = [
             post_seq INTEGER,
             created_at REAL NOT NULL
         )""",
-        """CREATE TABLE events (
+        """CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             swarm_id TEXT NOT NULL,
             member TEXT NOT NULL DEFAULT '',
@@ -84,14 +84,22 @@ MIGRATIONS: list[list[str]] = [
             detail TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL
         )""",
-        "CREATE INDEX idx_posts_swarm ON posts (swarm_id, seq)",
-        "CREATE INDEX idx_members_swarm ON members (swarm_id)",
-        "CREATE INDEX idx_members_child ON members (child_session_id)",
-        "CREATE INDEX idx_members_child_conv ON members (child_conv_key)",
-        "CREATE INDEX idx_swarms_conv ON swarms (conv_key)",
-        "CREATE INDEX idx_deliveries_swarm ON deliveries (swarm_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_posts_swarm ON posts (swarm_id, seq)",
+        "CREATE INDEX IF NOT EXISTS idx_members_swarm ON members (swarm_id)",
+        "CREATE INDEX IF NOT EXISTS idx_members_child ON members (child_session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_members_child_conv ON members (child_conv_key)",
+        "CREATE INDEX IF NOT EXISTS idx_swarms_conv ON swarms (conv_key)",
+        "CREATE INDEX IF NOT EXISTS idx_deliveries_swarm ON deliveries (swarm_id, id)",
     ],
 ]
+
+
+class SwarmExists(ValueError):
+    """Raised when a conversation already has a non-stopped swarm."""
+
+    def __init__(self, swarm_id: str):
+        super().__init__(f"swarm {swarm_id} is already active in this conversation")
+        self.swarm_id = swarm_id
 
 
 def _now() -> float:
@@ -111,9 +119,14 @@ class Board:
         self._lock = threading.RLock()
         self._db = sqlite3.connect(str(self._path), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA busy_timeout=5000")
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
-        self._migrate()
+        try:
+            self._migrate()
+        except Exception:
+            self._db.close()
+            raise
 
     # -- schema -----------------------------------------------------------
 
@@ -161,12 +174,22 @@ class Board:
     ) -> dict:
         swarm_id = swarm_id or new_swarm_id()
         now = _now()
-        with self._lock, self._db:
-            self._db.execute(
-                "INSERT INTO swarms (id, conv_key, session_id, session_key, task, status, cwd,"
-                " created_at, updated_at) VALUES (?,?,?,?,?, 'running', ?,?,?)",
-                (swarm_id, conv_key, session_id, session_key, task, cwd, now, now),
-            )
+        with self._lock:
+            # Check-and-insert under the board lock: two concurrent /swarm starts in
+            # one conversation must never produce two running swarms.
+            if conv_key:
+                existing = self._db.execute(
+                    "SELECT id FROM swarms WHERE conv_key=? AND status != 'stopped' LIMIT 1",
+                    (conv_key,),
+                ).fetchone()
+                if existing is not None:
+                    raise SwarmExists(str(existing["id"]))
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO swarms (id, conv_key, session_id, session_key, task, status, cwd,"
+                    " created_at, updated_at) VALUES (?,?,?,?,?, 'running', ?,?,?)",
+                    (swarm_id, conv_key, session_id, session_key, task, cwd, now, now),
+                )
         created = self.swarm(swarm_id)
         assert created is not None
         return created
@@ -178,27 +201,45 @@ class Board:
             ).fetchone()
             return dict(row) if row else None
 
-    def swarm_by_conv(self, conv_key: str) -> dict | None:
-        """Newest non-stopped swarm whose coordinator conversation is *conv_key*."""
+    def swarm_by_conv(self, conv_key: str, *, include_stopped: bool = False) -> dict | None:
+        """Newest swarm whose coordinator conversation is *conv_key*.
+
+        Only a running swarm by default; ``include_stopped`` is for the relay, which
+        still has to drain stop/land deliveries queued by /swarm stop.
+        """
         if not conv_key:
             return None
         with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM swarms WHERE conv_key=? AND status != 'stopped'"
-                " ORDER BY created_at DESC LIMIT 1",
-                (conv_key,),
-            ).fetchone()
+            if include_stopped:
+                row = self._db.execute(
+                    "SELECT * FROM swarms WHERE conv_key=? ORDER BY created_at DESC LIMIT 1",
+                    (conv_key,),
+                ).fetchone()
+            else:
+                row = self._db.execute(
+                    "SELECT * FROM swarms WHERE conv_key=? AND status != 'stopped'"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    (conv_key,),
+                ).fetchone()
             return dict(row) if row else None
 
-    def swarm_by_coordinator_session(self, session_id: str) -> dict | None:
+    def swarm_by_coordinator_session(
+        self, session_id: str, *, include_stopped: bool = False
+    ) -> dict | None:
         if not session_id:
             return None
         with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM swarms WHERE session_id=? AND status != 'stopped'"
-                " ORDER BY created_at DESC LIMIT 1",
-                (session_id,),
-            ).fetchone()
+            if include_stopped:
+                row = self._db.execute(
+                    "SELECT * FROM swarms WHERE session_id=? ORDER BY created_at DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = self._db.execute(
+                    "SELECT * FROM swarms WHERE session_id=? AND status != 'stopped'"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
             return dict(row) if row else None
 
     def swarm_by_member_session(self, session_id: str, conv_key: str = "") -> dict | None:
@@ -291,23 +332,26 @@ class Board:
 
     def set_member_state(self, swarm_id: str, name: str, state: str, reason: str = "",
                          *, _event: bool = True) -> dict:
-        member = self.member(swarm_id, name)
-        if member is None:
-            raise KeyError(f"no member @{name} in swarm {swarm_id}")
-        if member["state"] != state:
-            states.check_transition(member["state"], state)
-        with self._lock, self._db:
-            self._db.execute(
-                "UPDATE members SET state=?, updated_at=? WHERE swarm_id=? AND name=?",
-                (state, _now(), swarm_id, name),
-            )
-            if _event and member["state"] != state:
+        # The read-check-update must be one critical section: a concurrent kill and
+        # child-finish hook otherwise can overwrite a tombstone with WAITING.
+        with self._lock:
+            member = self.member(swarm_id, name)
+            if member is None:
+                raise KeyError(f"no member @{name} in swarm {swarm_id}")
+            if member["state"] != state:
+                states.check_transition(member["state"], state)
+            with self._db:
                 self._db.execute(
-                    "INSERT INTO events (swarm_id, member, kind, detail, created_at)"
-                    " VALUES (?,?,?,?,?)",
-                    (swarm_id, name, f"state:{member['state']}->{state}", reason, _now()),
+                    "UPDATE members SET state=?, updated_at=? WHERE swarm_id=? AND name=?",
+                    (state, _now(), swarm_id, name),
                 )
-        updated = self.member(swarm_id, name)
+                if _event and member["state"] != state:
+                    self._db.execute(
+                        "INSERT INTO events (swarm_id, member, kind, detail, created_at)"
+                        " VALUES (?,?,?,?,?)",
+                        (swarm_id, name, f"state:{member['state']}->{state}", reason, _now()),
+                    )
+            updated = self.member(swarm_id, name)
         assert updated is not None
         return updated
 
@@ -380,6 +424,17 @@ class Board:
                 item["mentions"] = json.loads(item["mentions"])
                 result.append(item)
             return result
+
+    def post_by_seq(self, seq: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM posts WHERE seq=?", (seq,)
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            item["mentions"] = json.loads(item["mentions"])
+            return item
 
     def last_post_at(self, swarm_id: str) -> float | None:
         with self._lock:

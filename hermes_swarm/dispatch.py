@@ -15,7 +15,9 @@ import re
 
 MARKER_RE = re.compile(r"\[swarm:([a-f0-9]{6,32})\s+@([a-zA-Z0-9_-]+)\]")
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+# \Z (not $): `$` also matches just before a trailing newline, so "abc\n" would
+# pass validation and then break marker parsing and branch names downstream.
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 RESERVED_NAMES = frozenset({"all", "coordinator", "user", "monitor"})
 
 BOARD_PROTOCOL = (
@@ -41,7 +43,7 @@ def parse_marker(text: str) -> tuple[str, str] | None:
 
 
 def valid_name(name: str) -> bool:
-    return bool(NAME_RE.match(name or "")) and name not in RESERVED_NAMES
+    return isinstance(name, str) and bool(NAME_RE.match(name)) and name not in RESERVED_NAMES
 
 
 def worker_goal(
