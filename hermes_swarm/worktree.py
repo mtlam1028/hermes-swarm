@@ -18,7 +18,9 @@ therefore:
   approval system sees it. Commands are disclosed in the README (rule 13).
 
 Landing merges the worker branch into the base branch and ABORTS on conflict
-(``git merge --abort``) instead of clobbering either side.
+(``git merge --abort``) instead of clobbering either side. Landing decides from
+git **return codes** and only removes a worktree after a confirmed exit-0
+commit and merge; any failure preserves the worktree and the worker's edits.
 """
 
 from __future__ import annotations
@@ -62,11 +64,26 @@ def plan_worktree(*, mode: str, cwd: str, swarm_id: str, member: str) -> Worktre
     return WorktreePlan("branch", path, branch, commands)
 
 
+def commit_command(*, path: str, message: str) -> str:
+    """Stage all worker edits in the worktree and commit them if anything changed.
+
+    Exit status is git's own: non-zero means ``git add`` or ``git commit`` failed
+    (nothing staged still exits 0: there is no commit to make), so callers decide
+    success from the return code, never from output text.
+    """
+    q = shlex.quote
+    return (
+        f"git -C {q(path)} add -A && "
+        f"(git -C {q(path)} diff --cached --quiet || git -C {q(path)} commit -m {q(message)})"
+    )
+
+
 def land_commands(*, cwd: str, branch: str, base_branch: str) -> list[str]:
     """Merge branch into base_branch; abort cleanly on conflict.
 
-    The last command prints LAND_OK or LAND_CONFLICT so the caller branches on
-    real output instead of exit codes alone.
+    The merge command prints LAND_OK / LAND_CONFLICT for reporting and exits
+    non-zero on failure so the caller can branch on git's return code instead of
+    inspecting a truncated output prefix.
     """
     q = shlex.quote
     return [
@@ -75,9 +92,14 @@ def land_commands(*, cwd: str, branch: str, base_branch: str) -> list[str]:
         (
             f"if git -C {q(cwd)} merge --no-ff --no-edit {q(branch)}; "
             f"then echo LAND_OK; "
-            f"else git -C {q(cwd)} merge --abort; echo LAND_CONFLICT; fi"
+            f"else git -C {q(cwd)} merge --abort; echo LAND_CONFLICT; exit 1; fi"
         ),
     ]
+
+
+def command_ok(exit_code: int | None) -> bool:
+    """True only for an explicit success return code (never for ``None``)."""
+    return isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code == 0
 
 
 def remove_worktree_commands(*, cwd: str, path: str, branch: str) -> list[str]:

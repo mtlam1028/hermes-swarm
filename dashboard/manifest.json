@@ -1,7 +1,14 @@
 {
   "name": "hermes-swarm",
   "label": "Swarm",
-  "description": "Read-only board backend for the hermes-swarm Desktop pane",
+  "description": "Live swarm board and Antigravity-style activity view (read-only)",
   "version": "0.1.0",
+  "icon": "Activity",
+  "tab": {
+    "path": "/hermes-swarm",
+    "position": "end"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
   "api": "plugin_api.py"
 }

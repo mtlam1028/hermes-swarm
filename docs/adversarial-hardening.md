@@ -91,7 +91,12 @@ sibling code paths were checked where noted.
     child rows stayed `ACTIVE` across process restart, consuming the live cap and
     silencing the stall monitor. Runtime init now retires orphaned `ACTIVE`
     members to `STOPPED` with a `recovery:orphaned_active` event; running swarms,
-    posts/seq and tombstones stay durable.
+    posts/seq and tombstones stay durable. **Refined in review round 2:** ACTIVE
+    rows carry an owner-process lease (PID + start-time token) and are retired
+    only when that owner is dead/reused or the row has no lease. A second
+    process loading the plugin while the coordinator that owns the live workers
+    is still running preserves them (`recovery:live_workers_preserved`) instead
+    of marking them stopped — see `docs/maintainer-review-round2.md`.
 17. **Worktree path traversal in direct helper** (`worktree.py`):
     `plan_worktree` accepted `../x` member/swarm ids and built escaping paths;
     unsafe ids/names now raise `ValueError` (names are also validated upstream).

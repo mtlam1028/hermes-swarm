@@ -7,6 +7,7 @@ Every handoff is a public post with a monotonic ``#seq`` number.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -16,6 +17,49 @@ from pathlib import Path
 from . import states
 
 SCHEMA_VERSION = 1
+
+
+def _read_proc_start(pid: int) -> str:
+    """Process start-time token from /proc/<pid>/stat (field 22), '' if unknown."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    # comm (field 2) can contain spaces and parentheses; split after the last ')'.
+    try:
+        tail = raw.rsplit(")", 1)[1].split()
+        return tail[19] if len(tail) > 19 else ""
+    except Exception:
+        return ""
+
+
+def current_process_identity() -> tuple[int, str]:
+    """(pid, start-time token) identifying this host process across PID reuse."""
+    pid = os.getpid()
+    return pid, _read_proc_start(pid)
+
+
+def process_is_alive(pid: int, start_token: str = "") -> bool:
+    """Whether *pid* (optionally matched by /proc start token) still exists."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # exists but owned by another user
+    except Exception:
+        return False
+    if start_token:
+        actual = _read_proc_start(pid)
+        if actual and actual != start_token:
+            return False  # PID was reused by a different process
+    return True
 
 # Ordered migrations; index 0 creates schema version 1. Each entry is a list of
 # SQL statements executed in one transaction, then meta.schema_version is bumped.
@@ -117,6 +161,7 @@ class Board:
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._owner = current_process_identity()
         self._db = sqlite3.connect(str(self._path), check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA busy_timeout=5000")
@@ -153,6 +198,19 @@ class Board:
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                         (str(version + 1),),
                     )
+            # Owner leases live in a side table so the on-disk schema version
+            # stays 1 for existing databases (CREATE IF NOT EXISTS is safe).
+            with self._db:
+                self._db.execute(
+                    """CREATE TABLE IF NOT EXISTS member_owners (
+                        swarm_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        pid INTEGER NOT NULL DEFAULT 0,
+                        proc_start TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (swarm_id, name)
+                    )"""
+                )
 
     @property
     def schema_version(self) -> int:
@@ -211,17 +269,39 @@ class Board:
             return None
         with self._lock:
             if include_stopped:
-                row = self._db.execute(
-                    "SELECT * FROM swarms WHERE conv_key=? ORDER BY created_at DESC LIMIT 1",
+                rows = self._db.execute(
+                    "SELECT * FROM swarms WHERE conv_key=? ORDER BY created_at DESC",
                     (conv_key,),
-                ).fetchone()
-            else:
-                row = self._db.execute(
-                    "SELECT * FROM swarms WHERE conv_key=? AND status != 'stopped'"
-                    " ORDER BY created_at DESC LIMIT 1",
-                    (conv_key,),
-                ).fetchone()
+                ).fetchall()
+                return self._pick_with_pending([dict(r) for r in rows])
+            row = self._db.execute(
+                "SELECT * FROM swarms WHERE conv_key=? AND status != 'stopped'"
+                " ORDER BY created_at DESC LIMIT 1",
+                (conv_key,),
+            ).fetchone()
             return dict(row) if row else None
+
+    def _pick_with_pending(self, rows: list[dict]) -> dict | None:
+        """Choose the newest swarm, but keep a stopped swarm with pending deliveries first.
+
+        A second swarm may be started in the same conversation right after
+        ``/swarm stop`` queued stop deliveries for the first one. Those queued
+        stops are still undelivered work for the old swarm, so relay must keep
+        selecting it until its queue is drained instead of stranding them behind
+        the new swarm row.
+        """
+        if not rows:
+            return None
+        for candidate in rows:
+            if candidate["status"] != "stopped":
+                continue
+            has_pending = self._db.execute(
+                "SELECT 1 FROM deliveries WHERE swarm_id=? LIMIT 1",
+                (candidate["id"],),
+            ).fetchone()
+            if has_pending is not None:
+                return candidate
+        return rows[0]
 
     def swarm_by_coordinator_session(
         self, session_id: str, *, include_stopped: bool = False
@@ -230,16 +310,16 @@ class Board:
             return None
         with self._lock:
             if include_stopped:
-                row = self._db.execute(
-                    "SELECT * FROM swarms WHERE session_id=? ORDER BY created_at DESC LIMIT 1",
+                rows = self._db.execute(
+                    "SELECT * FROM swarms WHERE session_id=? ORDER BY created_at DESC",
                     (session_id,),
-                ).fetchone()
-            else:
-                row = self._db.execute(
-                    "SELECT * FROM swarms WHERE session_id=? AND status != 'stopped'"
-                    " ORDER BY created_at DESC LIMIT 1",
-                    (session_id,),
-                ).fetchone()
+                ).fetchall()
+                return self._pick_with_pending([dict(r) for r in rows])
+            row = self._db.execute(
+                "SELECT * FROM swarms WHERE session_id=? AND status != 'stopped'"
+                " ORDER BY created_at DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
             return dict(row) if row else None
 
     def swarm_by_member_session(self, session_id: str, conv_key: str = "") -> dict | None:
@@ -297,9 +377,40 @@ class Board:
                 " VALUES (?,?,?,?,?)",
                 (swarm_id, name, "added", role, now),
             )
+        if state == states.ACTIVE:
+            self._stamp_owner(swarm_id, name)
         created = self.member(swarm_id, name)
         assert created is not None
         return created
+
+    # -- owner leases ----------------------------------------------------
+
+    def _stamp_owner(self, swarm_id: str, name: str) -> None:
+        pid, start = self._owner
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO member_owners"
+                " (swarm_id, name, pid, proc_start, updated_at) VALUES (?,?,?,?,?)",
+                (swarm_id, name, int(pid), start, _now()),
+            )
+
+    def _clear_owner(self, swarm_id: str, name: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "DELETE FROM member_owners WHERE swarm_id=? AND name=?",
+                (swarm_id, name),
+            )
+
+    def member_owner(self, swarm_id: str, name: str) -> tuple[int, str] | None:
+        """(pid, proc_start) of the host process that owns an ACTIVE member."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT pid, proc_start FROM member_owners WHERE swarm_id=? AND name=?",
+                (swarm_id, name),
+            ).fetchone()
+            if row is None:
+                return None
+            return int(row["pid"]), str(row["proc_start"] or "")
 
     def member(self, swarm_id: str, name: str) -> dict | None:
         with self._lock:
@@ -351,6 +462,10 @@ class Board:
                         " VALUES (?,?,?,?,?)",
                         (swarm_id, name, f"state:{member['state']}->{state}", reason, _now()),
                     )
+            if state == states.ACTIVE:
+                self._stamp_owner(swarm_id, name)
+            elif states.is_terminal(state):
+                self._clear_owner(swarm_id, name)
             updated = self.member(swarm_id, name)
         assert updated is not None
         return updated
@@ -364,6 +479,7 @@ class Board:
                 " WHERE swarm_id=? AND name=?",
                 (subagent_id, subagent_id, child_session_id, child_conv_key, _now(), swarm_id, name),
             )
+        self._stamp_owner(swarm_id, name)
 
     def set_worktree(self, swarm_id: str, name: str, *, path: str, branch: str, mode: str,
                      base_branch: str = "") -> None:
@@ -465,8 +581,36 @@ class Board:
             return [dict(row) for row in rows]
 
     def delete_delivery(self, delivery_id: int) -> None:
-        with self._lock, self._db:
-            self._db.execute("DELETE FROM deliveries WHERE id=?", (delivery_id,))
+        with self._lock:
+            with self._db:
+                row = self._db.execute(
+                    "SELECT * FROM deliveries WHERE id=?", (delivery_id,)
+                ).fetchone()
+                self._db.execute("DELETE FROM deliveries WHERE id=?", (delivery_id,))
+            if row is None:
+                return
+            # Consuming a wake/steer delivery persists its relay depth on the
+            # target member. In nested-call auto mode tools.py does this after a
+            # successful delegate_task; in handoff mode the delivery is deleted
+            # before the coordinator calls delegate_task natively, so the depth
+            # must be recorded here or the hop cap stops binding.
+            kind = row["kind"]
+            if kind not in ("wake", "steer"):
+                return
+            swarm_id, target = row["swarm_id"], row["target"]
+            member = self.member(swarm_id, target)
+            if member is None or not member.get("subagent_id"):
+                return
+            if kind == "wake":
+                # A successful auto wake already moved WAITING->ACTIVE and set
+                # the depth; only an undelivered handoff/failed wake is WAITING.
+                if member["state"] != states.WAITING:
+                    return
+            else:
+                # steer is admitted only while ACTIVE (guards discard others).
+                if member["state"] != states.ACTIVE:
+                    return
+            self.set_hop_depth(swarm_id, target, int(row["hop_depth"] or 0))
 
     # -- events -----------------------------------------------------------
 

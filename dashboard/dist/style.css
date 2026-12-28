@@ -1,0 +1,169 @@
+/* hermes-swarm dashboard tab — Antigravity-style live swarm animation.
+ * State logic is in dashboard/dist/index.js; this file only paints it.
+ * prefers-reduced-motion disables every keyframe/transition (static colours stay).
+ */
+
+.hs-swarm-page {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+  font-size: 0.875rem;
+  color: var(--ui-text-primary, inherit);
+}
+
+.hs-swarm-head { display: flex; flex-direction: column; gap: 0.15rem; }
+.hs-swarm-title { font-weight: 600; }
+.hs-swarm-task { color: var(--ui-text-tertiary, #94a3b8); }
+.hs-swarm-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  color: var(--ui-text-tertiary, #94a3b8);
+  font-size: 0.75rem;
+}
+.hs-swarm-section-title { font-weight: 600; padding-top: 0.4rem; }
+.hs-swarm-empty { padding: 0.75rem; color: var(--ui-text-tertiary, #94a3b8); }
+.hs-swarm-calm { color: var(--ui-text-tertiary, #94a3b8); }
+.hs-swarm-roster-row { padding: 0.1rem 0; }
+.hs-swarm-post { padding: 0.2rem 0; border-bottom: 1px solid var(--ui-stroke-secondary, rgba(148, 163, 184, 0.25)); }
+.hs-swarm-post-author { color: var(--ui-accent, #38bdf8); }
+.hs-swarm-mention { padding: 0.1rem 0; color: var(--ui-text-tertiary, #94a3b8); }
+.hs-swarm-activity-item { color: var(--ui-text-secondary, #cbd5e1); font-size: 0.8rem; }
+.hs-transition-text-woke { color: #22c55e; }
+.hs-transition-text-finished { color: #38bdf8; }
+.hs-transition-text-stopped { color: var(--ui-text-tertiary, #94a3b8); }
+.hs-transition-text-killed { color: #ef4444; }
+.hs-transition-text-spawned { color: #a855f7; }
+
+.hs-swarm-stage {
+  border: 1px solid var(--ui-stroke-secondary, rgba(148, 163, 184, 0.25));
+  border-radius: 8px;
+  background: radial-gradient(circle at 50% 45%, color-mix(in srgb, var(--ui-accent, #38bdf8) 10%, transparent), transparent 70%);
+  overflow: hidden;
+  max-width: 520px;
+}
+.hs-swarm-canvas { display: block; width: 100%; height: auto; }
+
+.hs-swarm-edge {
+  stroke: var(--ui-stroke-secondary, rgba(148, 163, 184, 0.35));
+  stroke-width: 1;
+  fill: none;
+}
+.hs-swarm-edge-flow {
+  stroke: var(--ui-accent, #38bdf8);
+  stroke-width: 1.4;
+  stroke-dasharray: 4 4;
+  animation: hs-swarm-dash 0.7s linear infinite;
+}
+.hs-swarm-flow-edge {
+  stroke: var(--ui-accent, #38bdf8);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+  opacity: 0.85;
+  animation: hs-swarm-dash 0.55s linear infinite;
+}
+.hs-swarm-flow-dot {
+  fill: var(--ui-accent, #38bdf8);
+  filter: drop-shadow(0 0 3px var(--ui-accent, #38bdf8));
+  animation: hs-swarm-flow 1.2s ease-out forwards;
+}
+.hs-swarm-core {
+  fill: color-mix(in srgb, var(--ui-accent, #38bdf8) 22%, transparent);
+  stroke: var(--ui-accent, #38bdf8);
+  stroke-width: 1.5;
+}
+.hs-swarm-core-live { animation: hs-swarm-pulse 1.5s ease-in-out infinite; }
+.hs-swarm-core-idle, .hs-swarm-core-static { stroke: var(--ui-stroke-secondary, rgba(148, 163, 184, 0.45)); }
+.hs-swarm-node-core {
+  fill: color-mix(in srgb, var(--ui-text-primary, #e2e8f0) 12%, transparent);
+  stroke: var(--ui-text-tertiary, #94a3b8);
+  stroke-width: 1.4;
+}
+.hs-swarm-state-active .hs-swarm-node-core {
+  stroke: var(--ui-accent, #38bdf8);
+  fill: color-mix(in srgb, var(--ui-accent, #38bdf8) 22%, transparent);
+}
+.hs-swarm-state-waiting .hs-swarm-node-core {
+  stroke: #f59e0b;
+  fill: rgba(245, 158, 11, 0.12);
+}
+.hs-swarm-state-stopped .hs-swarm-node-core {
+  stroke: var(--ui-text-tertiary, #94a3b8);
+  opacity: 0.65;
+}
+.hs-swarm-state-killed .hs-swarm-node-core {
+  stroke: #ef4444;
+  fill: rgba(239, 68, 68, 0.15);
+  opacity: 0.75;
+}
+.hs-motion-orbit .hs-swarm-node-core { animation: hs-swarm-pulse 1.4s ease-in-out infinite; }
+.hs-motion-breathe .hs-swarm-node-core { animation: hs-swarm-breathe 3.2s ease-in-out infinite; }
+.hs-swarm-orbit-ring {
+  fill: none;
+  stroke: var(--ui-accent, #38bdf8);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hs-swarm-spin 2.4s linear infinite;
+}
+.hs-swarm-transition {
+  fill: none;
+  stroke: var(--ui-accent, #38bdf8);
+  stroke-width: 1.4;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: hs-swarm-transition 0.9s ease-out forwards;
+}
+.hs-transition-woke { stroke: #22c55e; }
+.hs-transition-finished { stroke: #38bdf8; }
+.hs-transition-stopped { stroke: var(--ui-text-tertiary, #94a3b8); }
+.hs-transition-killed { stroke: #ef4444; }
+.hs-transition-spawned { stroke: #a855f7; }
+.hs-swarm-label {
+  fill: var(--ui-text-secondary, #cbd5e1);
+  font-size: 7px;
+  text-anchor: middle;
+  pointer-events: none;
+}
+.hs-swarm-kill-slash {
+  stroke: #ef4444;
+  stroke-width: 1.4;
+  animation: hs-swarm-kill 0.6s ease-out both;
+}
+
+@keyframes hs-swarm-spin { to { transform: rotate(360deg); } }
+@keyframes hs-swarm-pulse {
+  0%, 100% { opacity: 0.7; transform: scale(0.94); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+@keyframes hs-swarm-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 0.95; }
+}
+@keyframes hs-swarm-dash { to { stroke-dashoffset: -16; } }
+@keyframes hs-swarm-flow {
+  0% { opacity: 0; offset-distance: 0%; }
+  12% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { opacity: 0; offset-distance: 100%; }
+}
+@keyframes hs-swarm-transition {
+  0% { opacity: 0.95; transform: scale(0.7); }
+  100% { opacity: 0; transform: scale(1.9); }
+}
+@keyframes hs-swarm-kill {
+  0% { opacity: 0; transform: scale(1.4); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hs-swarm-page *,
+  .hs-swarm-page *::before,
+  .hs-swarm-page *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  .hs-swarm-flow-dot { opacity: 0; }
+}

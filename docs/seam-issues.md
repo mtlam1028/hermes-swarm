@@ -57,6 +57,11 @@ coordinator model calls the native `delegate_task` tool itself with those exact
 arguments; the hooks then bind the child. `swarm_relay` returns the same shape
 for `continue`/`steer`/`stop` actions when the nested call is refused.
 
+In handoff mode the wake/steer delivery is consumed before the coordinator
+calls `delegate_task`, so the relay `hop_depth` is persisted on the target
+member row when that delivery is removed; the hop cap keeps binding the same
+way it does in auto mode (see `docs/maintainer-review-round2.md`).
+
 Verified end-to-end in the real v1.1.1 profile: `swarm_dispatch` returned
 `mode=handoff`, the coordinator called `delegate_task` with the marked goals,
 three children (two workers + `@verifier`) ran, inherited the plugin toolset,

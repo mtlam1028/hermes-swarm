@@ -21,7 +21,9 @@ description: >-
   workers with clean context, a public append-only board carries every handoff,
   mentions route to wake/steer deliveries, @verifier checks workers, a
   deterministic @monitor posts a stall nudge, kill is a permanent tombstone and
-  per-worker share/branch worktrees land with conflict-safe abort.
+  per-worker share/branch worktrees land with conflict-safe abort (failed
+  commits/merges preserve worker edits). The optional Desktop pane animates live
+  swarm worker activity and message flow while a swarm is active.
   Disclosure — adds /swarm commands and five swarm_* tools; injects a coordinator
   turn on /swarm <task> (needs plugins.entries.hermes-swarm.allow_gateway_injection:
   true on gateway-backed surfaces); adds a system-prompt section to every new
@@ -30,8 +32,10 @@ description: >-
   paths; runs one background asyncio @monitor task (no model calls); rewrites the
   model name (same provider) on llm_request for bound swarm child sessions only;
   reads <profile>/config.yaml key delegation.worktree_isolation (declared in
-  config_keys); stores plain-text board data in plugin-data/hermes-swarm/swarm.db;
-  no network calls or credentials. Every active worker is a full agent session and
+  config_keys); stores plain-text board data in the active profile's
+  plugin-data/hermes-swarm/swarm.db (the Dashboard backend resolves the active
+  profile through plugin services, falling back to HERMES_HOME only when none is
+  resolvable); no network calls or credentials. Every active worker is a full agent session and
   consumes quota. Native subagent control is handed off to the coordinator's own
   delegate_task tool (public SDK seam issue #177386). Optional opt-in Desktop pane
   reads the plugin's own board read-only through /api/plugins/hermes-swarm/board.
@@ -39,7 +43,9 @@ maintainer: mtlam1028
 tier: community
 category: automation
 requires_hermes: ">=1.1.1"
-docs_url: https://github.com/mtlam1028/hermes-swarm/blob/<PINNED_40_HEX_JUDGED_SHA>/README.md
+# Stable documentation URL: the repo README at the default branch (`#readme`
+# anchor, the catalog convention), never a blob pinned to the entry's sha.
+docs_url: https://github.com/mtlam1028/hermes-swarm#readme
 version: "0.1.0"
 readme: true
 platforms: [linux, macos]

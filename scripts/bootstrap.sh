@@ -70,4 +70,12 @@ else
   exit 1
 fi
 
+echo "==> animation state logic test (Node, stubbed SDK)"
+if command -v node >/dev/null 2>&1; then
+  node "$REPO_ROOT/tests-js/animations.test.mjs"
+else
+  echo "bootstrap: node is required for the animation state logic test" >&2
+  exit 1
+fi
+
 echo "==> bootstrap OK (runtime: $RUNTIME_DIR, sha: $HERMES_SHA)"

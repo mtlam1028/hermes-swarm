@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from . import states
-from .board import Board
+from .board import Board, current_process_identity, process_is_alive
 from .settings import Settings
 
 _LOCAL_BACKENDS = ("", "local")
@@ -128,16 +128,32 @@ _RUNTIME: Runtime | None = None
 
 
 def _recover_after_restart(board: Board) -> int:
-    """Retire in-flight ACTIVE members left behind by a process/gateway restart.
+    """Retire ACTIVE members left behind by a genuine host/process restart.
 
-    Subagent processes do not survive a host restart; keeping such rows ACTIVE
-    would block the live cap and silence the stall monitor with a phantom child.
+    Loading the plugin is not the same as restarting the host: a second process
+    (dashboard, another gateway, a CLI call) opens the same durable board while
+    the coordinator process that owns the live workers is still running. In that
+    case every ACTIVE member whose owner process is alive elsewhere must be
+    preserved, because its subagent child is still running in that process.
+
+    A member is orphaned only when its owning process cannot be alive anymore:
+    the recorded owner PID is dead (or was reused by a different process), the
+    owner is this very process re-initialised after shutdown, or the row predates
+    owner tracking (no lease recorded).
     """
+    cur_pid, _cur_start = current_process_identity()
     retired = 0
     for swarm in board.running_swarms():
+        preserved = 0
         for member in board.members(swarm["id"]):
             if member["state"] != states.ACTIVE:
                 continue
+            owner = board.member_owner(swarm["id"], member["name"])
+            if owner is not None:
+                owner_pid, owner_start = owner
+                if owner_pid != cur_pid and process_is_alive(owner_pid, owner_start):
+                    preserved += 1
+                    continue
             board.set_member_state(
                 swarm["id"], member["name"], states.STOPPED,
                 "recovery: active child lost across restart",
@@ -147,6 +163,11 @@ def _recover_after_restart(board: Board) -> int:
                 detail=f"subagent={member.get('subagent_id') or ''} session={member.get('child_session_id') or ''}",
             )
             retired += 1
+        if preserved:
+            board.record_event(
+                swarm["id"], "recovery:live_workers_preserved",
+                detail=f"owner process still alive; preserved {preserved} active member(s)",
+            )
     return retired
 
 
