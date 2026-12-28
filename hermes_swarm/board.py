@@ -16,7 +16,7 @@ from pathlib import Path
 
 from . import states
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _read_proc_start(pid: int) -> str:
@@ -135,6 +135,12 @@ MIGRATIONS: list[list[str]] = [
         "CREATE INDEX IF NOT EXISTS idx_swarms_conv ON swarms (conv_key)",
         "CREATE INDEX IF NOT EXISTS idx_deliveries_swarm ON deliveries (swarm_id, id)",
     ],
+    [
+        # v2: optional kanban card binding (swarm ⇄ kanban bridge, 0.2.0).
+        # Both columns default to '' so existing rows survive the upgrade.
+        "ALTER TABLE swarms ADD COLUMN card_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE swarms ADD COLUMN board_slug TEXT NOT NULL DEFAULT ''",
+    ],
 ]
 
 
@@ -193,13 +199,20 @@ class Board:
             for version in range(current, SCHEMA_VERSION):
                 with self._db:
                     for statement in MIGRATIONS[version]:
-                        self._db.execute(statement)
+                        try:
+                            self._db.execute(statement)
+                        except sqlite3.OperationalError as exc:
+                            # SQLite ADD COLUMN has no IF NOT EXISTS. Tolerate a
+                            # column a prior partial run already added so a lost
+                            # meta version still recovers cleanly (idempotent).
+                            if "duplicate column name" not in str(exc):
+                                raise
                     self._db.execute(
                         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
                         (str(version + 1),),
                     )
-            # Owner leases live in a side table so the on-disk schema version
-            # stays 1 for existing databases (CREATE IF NOT EXISTS is safe).
+            # Owner leases live in a side table created with IF NOT EXISTS, so
+            # it is safe on every schema version (it predates the v2 bump).
             with self._db:
                 self._db.execute(
                     """CREATE TABLE IF NOT EXISTS member_owners (
@@ -228,7 +241,7 @@ class Board:
 
     def create_swarm(
         self, *, conv_key: str, session_id: str, session_key: str, task: str, cwd: str,
-        swarm_id: str | None = None,
+        swarm_id: str | None = None, card_id: str = "", board_slug: str = "",
     ) -> dict:
         swarm_id = swarm_id or new_swarm_id()
         now = _now()
@@ -245,8 +258,10 @@ class Board:
             with self._db:
                 self._db.execute(
                     "INSERT INTO swarms (id, conv_key, session_id, session_key, task, status, cwd,"
-                    " created_at, updated_at) VALUES (?,?,?,?,?, 'running', ?,?,?)",
-                    (swarm_id, conv_key, session_id, session_key, task, cwd, now, now),
+                    " card_id, board_slug, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?, 'running', ?,?,?,?,?)",
+                    (swarm_id, conv_key, session_id, session_key, task, cwd,
+                     card_id, board_slug, now, now),
                 )
         created = self.swarm(swarm_id)
         assert created is not None
@@ -354,6 +369,14 @@ class Board:
             self._db.execute(
                 "UPDATE swarms SET status=?, updated_at=? WHERE id=?",
                 (status, _now(), swarm_id),
+            )
+
+    def set_swarm_card(self, swarm_id: str, card_id: str, board_slug: str = "") -> None:
+        """Bind (or clear) the kanban card this swarm reports to."""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE swarms SET card_id=?, board_slug=?, updated_at=? WHERE id=?",
+                (card_id, board_slug, _now(), swarm_id),
             )
 
     # -- members ----------------------------------------------------------

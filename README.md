@@ -5,7 +5,9 @@ plugin SDK (`hermes_sdk.Plugin`): a coordinator splits a task across named
 workers with clean context, a public append-only board carries every handoff,
 mentions route to wake/steer deliveries, a `@verifier` checks 2–4 workers, a
 deterministic `@monitor` posts a stall nudge, and `kill` is a permanent
-tombstone. MIT licensed.
+tombstone. MIT licensed. **0.2.0** adds an optional kanban card bridge
+(`/swarm --card`, `swarm_admin sync`) and fixes a recovery↔handoff race that
+could orphan workers on a same-process hot-reload.
 
 > **Scope note (honest):** this is a small, transparent coordinator plugin, not
 > a replacement for the richer `swarm-board` plugin (bwotec/hermes-swarm) in the
@@ -62,7 +64,7 @@ without it.
 
 | Command | Effect |
 |---|---|
-| `/swarm <task>` | Turns this conversation into the swarm coordinator: creates the swarm row, posts the task publicly, and injects a coordinator turn (requires `allow_gateway_injection` on gateway-backed surfaces). |
+| `/swarm <task> [--card <id> [--board <slug>]]` | Turns this conversation into the swarm coordinator: creates the swarm row, posts the task publicly, and injects a coordinator turn (requires `allow_gateway_injection` on gateway-backed surfaces). With `--card`, binds the swarm to a kanban card and posts a best-effort bind comment (`--board` selects a non-default kanban board slug). |
 | `/swarm status` | Swarm id/status, roster with states, per-member model/branch/group. |
 | `/swarm board [N]` | Newest N board posts (default `board_page`). |
 | `/swarm add <name> [--model M] [--worktree share\|branch] [--role worker\|verifier] <brief>` | Queues a spawn delivery; injects a coordinator turn to call `swarm_relay`. |
@@ -73,19 +75,45 @@ without it.
 
 Tools (called by the coordinator model):
 
-- `swarm_dispatch(tasks, context)` — validates names/live cap, creates member
+- `swarm_dispatch(tasks, context, card, board)` — validates names/live cap, creates member
   rows and optional branch worktrees, and spawns workers with public briefs.
+  Optional `card`/`board` bind an unbound swarm to a kanban card (best-effort
+  bind comment).
 - `swarm_post(text)` — any swarm session appends a public post (`@name`,
   `@group`, `@all`, `@coordinator`).
 - `swarm_read(since, limit, include_events)` — board tail, roster, pending
   deliveries.
 - `swarm_relay()` — coordinator-only; drains queued spawn/wake/steer/stop/land/
   kill/model deliveries with state-machine guards.
-- `swarm_admin(action, name, model)` — `status | kill | stop | land | model`.
+- `swarm_admin(action, name, model)` — `status | kill | stop | land | model | sync`.
+  `sync` posts a bounded roster + recent-board summary to the bound kanban card.
 
 Worker protocol (written into each worker's goal): post findings to the board
 with `swarm_post`, read with `swarm_read`, stay inside the brief's ownership
 boundary, finish with a final report mentioning `@coordinator`.
+
+### Kanban card bridge (0.2.0)
+
+A swarm can be bound to a kanban card so its progress persists on the card and
+is judgeable after the chat ends:
+
+- **Bind:** `/swarm <task> --card <id> [--board <slug>]` or
+  `swarm_dispatch(card=…, board=…)` (only when the swarm is still unbound). A
+  best-effort `kanban_comment` announces the bind.
+- **Sync:** `swarm_admin action=sync` posts a **bounded** summary (swarm id +
+  task + member roster with states/roles + the last few board posts, each
+  length-capped) to the bound card. No card bound → error `reason=no_card`.
+- **Stop:** a whole-swarm stop (`swarm_admin stop` / `/swarm stop`) auto-posts a
+  final summary comment when a card is bound.
+
+All comments go through the public `kanban_comment` tool
+(`{task_id, body, board?}`; `board` omitted → active board). `kanban_comment` is
+not an agent-loop tool, so there is no nested-call seam. Comments are
+**best-effort**: a failure never fails start/dispatch/stop — bind/stop surface a
+`WARNING` in the output, and `sync` returns a clear error while leaving the swarm
+intact (the binding is durable; retry with `action=sync`). Decision rule: use a
+swarm for live multi-worker coordination; bind it to a card with `--card` when
+the result must persist and be independently judged.
 
 ## How it works
 
@@ -99,9 +127,17 @@ boundary, finish with a final report mentioning `@coordinator`.
   → gateway `session_key` → `services.sessions.lineage(session_id)[0]` → raw
   `session_id`. Compression moving a session does not lose the swarm. Evidence:
   [docs/c4-identity-evidence.md](docs/c4-identity-evidence.md).
-- **Board.** SQLite WAL in `services.data_dir` (`swarm.db`, schema v1 with
-  ordered migrations): `swarms`, `members`, `posts` (monotonic `#seq`),
-  `deliveries`, `events`.
+- **Board.** SQLite WAL in `services.data_dir` (`swarm.db`, schema v2 with
+  ordered migrations; v2 adds `swarms.card_id`/`board_slug` for the kanban
+  bridge): `swarms`, `members`, `posts` (monotonic `#seq`), `deliveries`,
+  `events`.
+- **Recovery.** On re-init, an ACTIVE member whose owner lease is the SAME live
+  process instance (pid + `/proc` start token) is preserved (hot-reload / pending
+  handoff), as is a member owned by another live process; everything else
+  (genuine restart with a reused PID, dead owner, no lease) is retired. STOPPED/
+  KILLED rows are never revived. This fixes the race where a same-process
+  hot-reload retired an ACTIVE-but-unbound handoff worker, which the start hook
+  then refused to bind.
 - **Hooks.** `subagent.started` binds a child to its member row by the
   `[swarm:<id> @<name>]` marker at the start of its goal (fires on spawn and on
   `continue`); `subagent.stopped` moves `active → waiting` and posts the child's
@@ -132,6 +168,34 @@ boundary, finish with a final report mentioning `@coordinator`.
   monkeypatch or side channel is used. If a future Hermes lets nested calls
   dispatch, the same code path switches to auto mode. Details:
   [docs/seam-issues.md](docs/seam-issues.md).
+- **Profile-pinned workers (B2) are CUT (0.2.0).** A distinct cross-profile seam
+  blocks routing a worker to another profile: plugin tools are profile-confined
+  (`tools/registry.py:551-555`), children are built inside
+  `delegated_profile_scope` (`agent/subagents/spawn.py:310-365`) without the
+  parent's plugin tools, and each profile opens its own profile-local `swarm.db`.
+  A cross-profile worker would bind but have no `swarm_post`/`swarm_read` →
+  silent board failure. Per the advisor ruling, B2 is cut, a public seam issue is
+  being filed, and profile pinning is re-scoped as a follow-up needing a
+  cross-profile board-access design + a C5 existence proof. No private-import
+  workaround. Details: [docs/seam-issues.md](docs/seam-issues.md).
+- **Backend-declares-profile dependency.** A per-task `profile` (future B2) is
+  accepted only when the session's delegation backend DECLARES it (the user-layer
+  `advanced-delegation` `profile_routes` provider). On a vanilla default backend
+  the parameter is undeclared and the task is refused.
+- **Kanban-worker profile-route refusal.** From a kanban-worker coordinator,
+  `kanban_comment` on a card other than its own task is refused by core
+  (`agent/subagents/routes.py:193-202` `_refuse_under_worker_snapshot`).
+  `swarm_admin sync` surfaces the refusal as a clear error and leaves the swarm
+  intact; commenting the worker's OWN card is allowed.
+- **Non-Linux pid-only identity degradation (E1).** On macOS there is no `/proc`,
+  so `current_process_identity()` degrades to pid-only (both start tokens `''`).
+  A same-instance hot-reload still preserves correctly, but a genuine restart
+  that REUSES the PID can leave a stale ACTIVE member until the `@monitor` stall
+  nudge or an explicit stop. Linux uses the `/proc` start token to distinguish
+  process instances.
+- **No downgrade (schema v2).** v2 adds `swarms.card_id`/`board_slug`. The
+  downgrade guard refuses to open a newer board with an older plugin
+  (`RuntimeError`). Do not run an older plugin against an upgraded `swarm.db`.
 - **Gateway injection flag.** `/swarm <task>` needs
   `plugins.entries.hermes-swarm.allow_gateway_injection: true` on gateway-backed
   surfaces; without it `ctx.session.inject` returns `False` and the reply says
@@ -227,6 +291,7 @@ boundary, finish with a final report mentioning `@coordinator`.
 | `kill` permanent tombstone; remove lands changes first | `killed` never revived; branch workers land before kill/stop | Implemented (land conflict aborts the kill) |
 | Worker worktree `share`/`branch`; `/swarm land` aborts on conflict | Same, via `git worktree` + `merge --abort` | Needs persistent local checkout (C1) |
 | Product-internal spawn/steer/stop | Hand-off to native `delegate_task` until #177386 lands | Public-SDK seam gap, disclosed |
+| (no kanban equivalent) | Optional `--card` binding + `swarm_admin sync` bounded comments via public `kanban_comment` | Added 0.2.0; best-effort, coordinator-only |
 | Desktop/TUI rendering of the swarm | Minimal opt-in Desktop pane; TUI/CLI show the board through `/swarm board` | Desktop pane not runtime-verified here |
 
 ## Settings (`config_schema`)
@@ -253,7 +318,10 @@ scripts/bootstrap.sh
 builds a clean Hermes v1.1.1 runtime from the pinned commit
 `4f19896848cf7d09d934ec99c12f1c2e6c7de6ec` with `uv sync --frozen` (C8), then
 runs `hermes plugins manifest --check`, `hermes plugins validate . --require-sdk
---install-deps` and the stdlib `unittest` suite. CI runs the same script.
+--install-deps` and the stdlib `unittest` suite (161 baseline + recovery-race and
+kanban-bridge regressions in `tests/test_recovery_race.py` and
+`tests/test_kanban_bridge.py`), plus the Node desktop-contract and animations
+checks. CI runs the same script.
 
 Manual run against an existing runtime:
 

@@ -17,6 +17,7 @@ monitor = PKG.monitor
 modelpin = PKG.modelpin
 tools = PKG.tools
 Board = PKG.board.Board
+SCHEMA_VERSION = PKG.board.SCHEMA_VERSION
 Settings = PKG.settings.Settings
 
 
@@ -130,7 +131,7 @@ class BoardTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_schema_version_and_wal(self):
-        self.assertEqual(self.board.schema_version, 1)
+        self.assertEqual(self.board.schema_version, SCHEMA_VERSION)
         self.assertEqual(self.board._db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
 
     def test_posts_seq_monotonic_across_reopen(self):
@@ -147,7 +148,7 @@ class BoardTests(unittest.TestCase):
         # A second Board over the same file must not re-run migrations.
         other = Board(self.path)
         try:
-            self.assertEqual(other.schema_version, 1)
+            self.assertEqual(other.schema_version, SCHEMA_VERSION)
         finally:
             other.close()
 

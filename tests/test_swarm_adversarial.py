@@ -540,7 +540,7 @@ class BoardIntegrityTests(AdvBase):
             conn.close()
             reopened = Board(path)
             try:
-                self.assertEqual(reopened.schema_version, 1)
+                self.assertEqual(reopened.schema_version, PKG.board.SCHEMA_VERSION)
                 self.assertEqual(reopened.swarm(swarm["id"])["task"], "keep")
                 self.assertEqual(reopened.posts(swarm["id"])[0]["text"], "before")
                 self.assertEqual(reopened.post(swarm["id"], "coordinator", "after"), 2)
@@ -1011,6 +1011,15 @@ class LimitsAndRestartTests(AdvBase):
         handle1.board.bind_child(swarm_id, "alive", subagent_id="sa-1", child_session_id="cs-1")
         handle1.board.add_member(swarm_id, "ghost", state=states.KILLED)
         handle1.board.post(swarm_id, "coordinator", "before restart")
+        # Simulate a genuine restart: the recorded owner is a previous process
+        # instance (same PID reused, different /proc start token). Re-init in the
+        # live process must then retire the orphan, not preserve it (the spec's
+        # same-live-instance preserve only applies when BOTH tokens match).
+        with handle1.board._lock:
+            handle1.board._db.execute(
+                "UPDATE member_owners SET proc_start=? WHERE swarm_id=? AND name=?",
+                ("previous-process-instance", swarm_id, "alive"))
+            handle1.board._db.commit()
         runtime_mod.shutdown_runtime()
         handle2 = runtime_mod.init_runtime(fs.to_services(), "hermes-swarm")
         try:
@@ -1045,6 +1054,14 @@ class LimitsAndRestartTests(AdvBase):
             swarm_id = swarm["id"]
             handle.board.add_member(swarm_id, "live", state=states.ACTIVE)
             handle.board.add_member(swarm_id, "ghost", state=states.KILLED)
+            # The copied board represents a gateway that has since restarted:
+            # mark the live member's owner as a previous process instance so the
+            # new host retires the orphan instead of preserving a phantom.
+            with handle.board._lock:
+                handle.board._db.execute(
+                    "UPDATE member_owners SET proc_start=? WHERE swarm_id=? AND name=?",
+                    ("previous-process-instance", swarm_id, "live"))
+                handle.board._db.commit()
             src = sqlite3.connect(str(handle.data_dir / "swarm.db"))
             dst = sqlite3.connect(str(backup))
             try:

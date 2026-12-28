@@ -69,3 +69,44 @@ posted to the board and were woken by `continue` (docs/demo-transcript.md).
 
 When a future Hermes lets a nested `delegate_task` call dispatch, the same code
 path succeeds and the plugin switches to auto mode with no change.
+
+## B2 (0.2.0) — cross-profile worker seam: profile-pinned workers CUT
+
+A second, distinct seam blocks **profile-pinned workers** (routing a worker to a
+different Hermes profile). It is NOT the `delegate_task` intercept above; the
+mechanics of passing a `profile` through `delegate_task` are fine. The blocker is
+that a cross-profile worker cannot use the coordinator's board:
+
+1. **Plugin tools are profile-confined.** `tools/registry.py:551-555` — plugin
+   overlays are keyed by the resolved `HERMES_HOME` and "remain confined to the
+   profile that loaded them"; `register()` forbids a plugin caller naming another
+   scope (`registry.py:876-890`). `hermes_cli/plugins.py` keeps manager-local
+   registries per profile.
+2. **Children are built inside `delegated_profile_scope(profile_home)`**
+   (`agent/subagents/spawn.py:310-365`); `_build_child_preserving_parent_tools`
+   (`results.py:337`) only protects the parent's resolved-names cache — it does
+   NOT inject the parent's plugin tools into the child.
+3. **Per-profile board.** Each profile instance opens its own profile-local
+   `services.data_dir/swarm.db`; `init_runtime` overwrites the process-global
+   `_RUNTIME` per profile activation. Installing the plugin into every target
+   profile does not share a board (separate DBs; the runtime flips between
+   profiles). The `llm_request` model-pin middleware is likewise manager-local.
+
+⇒ A profile-routed worker would bind (the start hook fires in the coordinator's
+context) but have **no `swarm_post`/`swarm_read`/`swarm_relay`** — its brief's
+board protocol references unavailable tools → silent board failure. This is
+prior-ruling condition **C5** (prove workers actually receive the plugin tools in
+a fresh real profile, else stop + file issue).
+
+**Disposition (advisor §4, binding):** B2 is CUT from 0.2.0. Ship the recovery
+fix + kanban bridge (A+B1); a public cross-profile seam issue is being filed
+(tracked alongside #177386); profile pinning is re-scoped as a follow-up card
+that must first design cross-profile board access and pass a C5 existence proof
+(real multiplexed gateway, fresh real profile, worker posts to the coordinator's
+board and the coordinator reads it). No private-import / monkeypatch workaround
+is used (C9).
+
+Secondary dependency (also disclosed): a per-task `profile` is accepted only when
+the session's delegation backend **declares** it (here the user-layer
+`advanced-delegation` `profile_routes` provider). On a vanilla default backend the
+parameter is undeclared and the task is refused.

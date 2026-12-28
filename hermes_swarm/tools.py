@@ -19,7 +19,7 @@ from typing import Literal
 from hermes_sdk import ToolCall, ToolError, ToolParams
 from pydantic import Field
 
-from . import dispatch, identity, modelpin, prompt, routing, runtime as rt, states, worktree
+from . import dispatch, identity, kanban, modelpin, prompt, routing, runtime as rt, states, worktree
 from .board import new_swarm_id
 
 
@@ -285,6 +285,8 @@ def swarm_dispatch(
     ctx: ToolCall,
     tasks: list[DispatchTask],
     context: str = "",
+    card: str = "",
+    board: str = "",
 ) -> dict | ToolError:
     """Coordinator-only: spawn workers with public briefs on the shared swarm board.
 
@@ -293,7 +295,13 @@ def swarm_dispatch(
     worker's goal starts with a marker the subagent hooks bind to its member
     row. On inline (one-shot/cron) surfaces the call joins and blocks until the
     children finish; on interactive surfaces it returns a background dispatch.
+
+    Optional card/board bind this swarm to a kanban card when it is still
+    unbound; a best-effort kanban_comment announces the bind and a failed
+    comment surfaces as a warning (the binding itself is durable).
     """
+    card_id = (card or "").strip()
+    board_slug = (board or "").strip()
     handle = _runtime()
     if handle is None:
         return ToolError("hermes-swarm runtime is not initialised", {"reason": "no_runtime"})
@@ -311,6 +319,19 @@ def swarm_dispatch(
 
     board = handle.board
     swarm_id = swarm["id"]
+    bind_warning = ""
+    if card_id and not (swarm.get("card_id") or ""):
+        board.set_swarm_card(swarm_id, card_id, board_slug)
+        swarm = board.swarm(swarm_id) or swarm
+        err = kanban.comment(ctx.services, card_id, kanban.bind_body(swarm), board_slug)
+        if err:
+            bind_warning = (
+                f"kanban bind comment failed for card {card_id}: {err}. "
+                "The swarm is bound; retry with swarm_admin action=sync."
+            )
+            board.record_event(swarm_id, "kanban:bind_failed", detail=err[:300])
+        else:
+            board.record_event(swarm_id, "kanban:bind", detail=card_id)
     existing = {m["name"]: m for m in board.members(swarm_id)}
     live = [m for m in existing.values() if states.is_live(m["state"])]
     if len(live) + len(tasks) > handle.settings.max_live_members:
@@ -343,7 +364,7 @@ def swarm_dispatch(
             return ToolError(f"@{name} already exists in this swarm.", {"reason": "duplicate_name"})
 
     cwd = ctx.session.cwd or swarm.get("cwd") or ""
-    warnings: list[str] = []
+    warnings: list[str] = [bind_warning] if bind_warning else []
     planned: list[dict] = []
     for task in tasks:
         try:
@@ -1044,7 +1065,7 @@ def _kill_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, name: str) -> d
 
 def swarm_admin(
     ctx: ToolCall,
-    action: Literal["status", "kill", "stop", "land", "model"],
+    action: Literal["status", "kill", "stop", "land", "model", "sync"],
     name: str = "",
     model: str = "",
 ) -> dict | ToolError:
@@ -1054,7 +1075,10 @@ def swarm_admin(
     branch changes first; a conflict aborts the kill). stop [name]: retire a
     member (land-first when branch) or the whole swarm. land <name>: merge a
     branch worktree, aborting on conflict. model <name> [model]: update a pin
-    (empty model clears it).
+    (empty model clears it). sync: post a bounded roster + recent-board summary
+    to the bound kanban card via the public kanban_comment tool (errors with
+    reason no_card when nothing is bound; comment failures leave the swarm
+    intact and surface the kanban error).
     """
     handle = _runtime()
     if handle is None:
@@ -1079,6 +1103,23 @@ def swarm_admin(
             ],
             "pending_deliveries": len(board.pending_deliveries(swarm_id)),
         }
+    if action == "sync":
+        card_id = swarm.get("card_id") or ""
+        if not card_id:
+            return ToolError(
+                "No kanban card is bound to this swarm. Bind one with /swarm <task> --card <id>"
+                " or swarm_dispatch(card=...).",
+                {"reason": "no_card"},
+            )
+        summary = kanban.bounded_summary(board, swarm)
+        err = kanban.comment(ctx.services, card_id, summary, swarm.get("board_slug") or "")
+        if err:
+            board.record_event(swarm_id, "kanban:sync_failed", detail=err[:300])
+            return ToolError(f"kanban_comment failed: {err}",
+                             {"reason": "kanban_failed", "card_id": card_id})
+        board.record_event(swarm_id, "kanban:sync", detail=card_id)
+        return {"outcome": "synced", "swarm_id": swarm_id, "card_id": card_id,
+                "board": swarm.get("board_slug") or "", "chars": len(summary)}
     if action == "model":
         if not name:
             return ToolError("action='model' needs a member name.", {"reason": "missing_name"})
@@ -1146,9 +1187,22 @@ def swarm_admin(
     board.set_swarm_status(swarm_id, "stopped")
     board.post(swarm_id, "coordinator", "swarm stopped", mentions=[])
     board.record_event(swarm_id, "swarm:stopped", detail=",".join(results))
-    return {"outcome": "stopped", "swarm_id": swarm_id, "retired": results,
-            "unlanded_branches": [m["name"] for m in board.members(swarm_id)
-                                  if m["state"] == states.STOPPED and m["worktree_mode"] == "branch"]}
+    stop_warning = ""
+    card_id = swarm.get("card_id") or ""
+    if card_id:
+        stopped_swarm = board.swarm(swarm_id) or swarm
+        err = kanban.sync_card(ctx.services, board, stopped_swarm)
+        if err:
+            stop_warning = f"kanban stop summary failed for card {card_id}: {err}"
+            board.record_event(swarm_id, "kanban:stop_failed", detail=err[:300])
+        else:
+            board.record_event(swarm_id, "kanban:stop_sync", detail=card_id)
+    result = {"outcome": "stopped", "swarm_id": swarm_id, "retired": results,
+              "unlanded_branches": [m["name"] for m in board.members(swarm_id)
+                                    if m["state"] == states.STOPPED and m["worktree_mode"] == "branch"]}
+    if stop_warning:
+        result["warnings"] = [stop_warning]
+    return result
 
 
 # Re-exported for the commands module.

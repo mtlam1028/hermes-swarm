@@ -2,9 +2,11 @@
 
 Slash commands run outside any tool call, so they have no nested-tool grant
 and can never spawn a child or run git directly. Everything they do is:
-mutate the SQLite board, queue deliveries, and inject a coordinator turn with
+mutate the SQLite board, queue deliveries, inject a coordinator turn with
 ``ctx.session.inject`` telling the coordinator which tool to call
-(``swarm_dispatch`` / ``swarm_relay`` / ``swarm_admin``).
+(``swarm_dispatch`` / ``swarm_relay`` / ``swarm_admin``), and post best-effort
+kanban card comments (bind / stop) through the public ``kanban_comment`` tool
+when a card is bound — a failed comment only adds a warning to the reply.
 """
 
 from __future__ import annotations
@@ -14,12 +16,12 @@ import shlex
 
 from hermes_sdk import CommandContext
 
-from . import dispatch, identity, modelpin, prompt, routing, runtime as rt, states
+from . import dispatch, identity, kanban, modelpin, prompt, routing, runtime as rt, states
 from . import tools as T
 from .board import SwarmExists
 
 USAGE = (
-    "Usage: /swarm <task> | /swarm status | /swarm board [N] | "
+    "Usage: /swarm <task> [--card <id> [--board <slug>]] | /swarm status | /swarm board [N] | "
     "/swarm add <name> [--model M] [--worktree share|branch] [--role worker|verifier] <brief> | "
     "/swarm say <@target> <text> | /swarm kill <name|all> | /swarm land <name> | /swarm stop"
 )
@@ -72,7 +74,35 @@ def _get_swarm(ctx: CommandContext, handle: rt.Runtime, *, include_stopped: bool
     return swarm
 
 
-def _start(ctx: CommandContext, handle: rt.Runtime, task: str) -> str:
+def _parse_start_flags(parts: list[str]) -> tuple[list[str], str, str, str]:
+    """Split ``--card <id>`` / ``--board <slug>`` out of a start command.
+
+    Returns (task_parts, card_id, board_slug, error). Flags may appear anywhere
+    among the task words; everything else is joined back into the task text.
+    """
+    task_parts: list[str] = []
+    card_id = ""
+    board_slug = ""
+    i = 0
+    while i < len(parts):
+        token = parts[i]
+        if token in ("--card", "--board"):
+            if i + 1 >= len(parts):
+                return [], "", "", f"Missing value for {token}. Usage: /swarm <task> [--card <id> [--board <slug>]]"
+            value = parts[i + 1]
+            if token == "--card":
+                card_id = value
+            else:
+                board_slug = value
+            i += 2
+            continue
+        task_parts.append(token)
+        i += 1
+    return task_parts, card_id.strip(), board_slug.strip(), ""
+
+
+def _start(ctx: CommandContext, handle: rt.Runtime, task: str,
+           card_id: str = "", board_slug: str = "") -> str:
     key = identity.conv_key(ctx.services, ctx.session_id, None, ctx.session_key)
     swarm = _get_swarm(ctx, handle)
     if swarm is not None:
@@ -88,7 +118,7 @@ def _start(ctx: CommandContext, handle: rt.Runtime, task: str) -> str:
     try:
         swarm = handle.board.create_swarm(
             conv_key=key, session_id=ctx.session_id, session_key=ctx.session_key,
-            task=task.strip(), cwd=cwd,
+            task=task.strip(), cwd=cwd, card_id=card_id, board_slug=board_slug,
         )
     except SwarmExists as exc:
         return (
@@ -98,6 +128,17 @@ def _start(ctx: CommandContext, handle: rt.Runtime, task: str) -> str:
     handle.remember_coordinator(swarm["id"], ctx.session)
     handle.board.post(swarm["id"], "user", task.strip(), mentions=[])
     handle.board.record_event(swarm["id"], "swarm:started", detail=key[:24])
+    bind_note = ""
+    if card_id:
+        err = kanban.comment(ctx.services, card_id, kanban.bind_body(swarm), board_slug)
+        if err:
+            handle.board.record_event(swarm["id"], "kanban:bind_failed", detail=err[:300])
+            bind_note = (
+                f" WARNING: kanban bind comment failed for card {card_id}: {err}."
+                " The swarm is bound; use swarm_admin action=sync to retry."
+            )
+        else:
+            handle.board.record_event(swarm["id"], "kanban:bind", detail=card_id)
     turn = (
         f"[hermes-swarm] You are now the COORDINATOR of swarm {swarm['id']} in this conversation.\n"
         f"Task: {task.strip()}\n\n"
@@ -111,8 +152,9 @@ def _start(ctx: CommandContext, handle: rt.Runtime, task: str) -> str:
         "technical work yourself. Quota: every active worker is a full agent session."
     )
     injected = _inject(ctx, turn)
+    card_note = f" Bound to kanban card {card_id}." if card_id else ""
     return (
-        f"Swarm {swarm['id']} started. Coordinator turn {'queued' if injected else 'NOT queued'}.\n"
+        f"Swarm {swarm['id']} started.{card_note} Coordinator turn {'queued' if injected else 'NOT queued'}.{bind_note}\n"
         + _state_line(handle, swarm)
     )
 
@@ -305,6 +347,15 @@ def _cmd_stop(ctx: CommandContext, handle: rt.Runtime, swarm: dict) -> str:
         note += f" {pending} stop deliveries are queued; the coordinator's next swarm_relay drains them."
     if unlanded:
         note += " Unlanded branch worktrees remain for: " + ", ".join("@" + n for n in unlanded) + "."
+    card_id = swarm.get("card_id") or ""
+    if card_id:
+        stopped_swarm = board.swarm(swarm_id) or swarm
+        err = kanban.sync_card(ctx.services, board, stopped_swarm)
+        if err:
+            board.record_event(swarm_id, "kanban:stop_failed", detail=err[:300])
+            note += f" WARNING: kanban stop summary failed for card {card_id}: {err}."
+        else:
+            board.record_event(swarm_id, "kanban:stop_sync", detail=card_id)
     return f"Swarm {swarm_id} stopped; retired {len(retired)} member(s).{note}"
 
 
@@ -320,7 +371,11 @@ def handle_swarm(ctx: CommandContext, raw_args: str) -> str:
             return _state_line(handle, swarm) if swarm else USAGE
         head = parts[0]
         if head not in _SUBCOMMANDS:
-            return _start(ctx, handle, " ".join(parts))
+            task_parts, card_id, board_slug, flag_error = _parse_start_flags(parts)
+            if flag_error:
+                return flag_error
+            return _start(ctx, handle, " ".join(task_parts),
+                          card_id=card_id, board_slug=board_slug)
         swarm = _get_swarm(ctx, handle, include_stopped=head in ("status", "board", "land"))
         if head == "status":
             if swarm is None:

@@ -1,11 +1,18 @@
 name: hermes-swarm
-version: "0.1.0"
-description: "Antigravity-style /swarm for Hermes: a coordinator splits work across named workers with clean context, a public append-only board, mention routing that wakes idle children, @verifier and deterministic @monitor roles, hop-capped relays, permanent kill tombstones and per-worker share/branch worktrees with conflict-safe land."
+version: "0.2.0"
+description: "Antigravity-style /swarm for Hermes: a coordinator splits work across named workers with clean context, a public append-only board, mention routing that wakes idle children, @verifier and deterministic @monitor roles, hop-capped relays, permanent kill tombstones and per-worker share/branch worktrees with conflict-safe land. Optional kanban card binding (/swarm --card, swarm_admin sync) posts best-effort progress comments to a bound card via the public kanban_comment tool."
 author: "mtlam1028"
 license: MIT
 homepage: https://github.com/mtlam1028/hermes-swarm#readme
 requires_hermes: ">=1.1.1"
-tags: [swarm, delegation, orchestration, multi-agent, board]
+platforms: [linux, macos]
+tags: [swarm, delegation, orchestration, multi-agent, board, kanban]
+known_issues:
+  - "Profile-pinned workers (B2) are CUT in 0.2.0: plugin tools are profile-confined and each profile opens its own swarm.db, so a worker delegated to another profile would bind but have no swarm_post/swarm_read (silent board failure). Cross-profile board access is undesigned; a public seam issue is being filed. See docs/seam-issues.md."
+  - "From a kanban-worker coordinator, kanban_comment on a card other than its own task is refused by core (agent/subagents/routes.py); swarm_admin sync surfaces the refusal as an error and leaves the swarm intact."
+  - "Per-task profile routing (future B2) is accepted only when the delegation backend DECLARES it (advanced-delegation profile_routes); a vanilla default backend refuses the parameter."
+  - "On non-Linux (macOS) there is no /proc, so process identity degrades to pid-only; a genuine restart that reuses the PID can leave a stale ACTIVE member until the @monitor stall nudge or an explicit stop."
+  - "Board schema v2 adds swarms.card_id/board_slug; an older plugin (schema v1) refuses to open a v2 board (RuntimeError). Do not run an older plugin against an upgraded board (no downgrade)."
 config_keys:
   - delegation.worktree_isolation
 config_schema:

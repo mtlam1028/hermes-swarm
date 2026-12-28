@@ -128,20 +128,41 @@ _RUNTIME: Runtime | None = None
 
 
 def _recover_after_restart(board: Board) -> int:
-    """Retire ACTIVE members left behind by a genuine host/process restart.
+    """Retire ACTIVE members whose owning process instance is gone.
 
-    Loading the plugin is not the same as restarting the host: a second process
-    (dashboard, another gateway, a CLI call) opens the same durable board while
-    the coordinator process that owns the live workers is still running. In that
-    case every ACTIVE member whose owner process is alive elsewhere must be
-    preserved, because its subagent child is still running in that process.
+    Loading the plugin is not the same as restarting the host. Two cases must
+    preserve an ACTIVE member's lease:
 
-    A member is orphaned only when its owning process cannot be alive anymore:
-    the recorded owner PID is dead (or was reused by a different process), the
-    owner is this very process re-initialised after shutdown, or the row predates
-    owner tracking (no lease recorded).
+    1. SAME live process instance (owner_pid == cur_pid AND owner_start ==
+       cur_start): a hot-reload / re-init inside the still-running coordinator
+       process. Its subagent children are alive here, or a dispatch handoff is
+       pending and the start hook has not bound the child yet. Retiring such a
+       member would make the start hook refuse the bind (stopped-member guard)
+       and strand the worker unbound — the handoff↔recovery race this fixes.
+    2. Owner alive in ANOTHER process (owner_pid != cur_pid AND
+       process_is_alive(owner_pid, owner_start)): a second process (dashboard,
+       another gateway, a CLI call) opened the same durable board while the
+       coordinator that owns the live workers keeps running.
+
+    Everything else is retired: a genuine restart (same PID reused but a
+    different /proc start token, or a different PID whose process is dead), and
+    rows with no recorded lease. Only ACTIVE rows are considered — STOPPED and
+    KILLED members are never revived, and stop/kill semantics are unchanged.
+
+    Edge cases:
+    - Both start tokens '' with matching PID (unreadable /proc, or non-Linux):
+      preserve. Never orphan a possibly-live handoff worker. On macOS there is
+      no /proc, so identity degrades to pid-only and a genuine restart that
+      reuses the PID can leave a stale ACTIVE member (disclosed in the README).
+    - Asymmetric tokens (one '' and one not) fail the same-instance match and
+      retire. Effectively impossible mid-process on Linux: /proc/self/stat
+      readability does not change while the process runs.
+    - Trade-off: a same-instance ACTIVE member whose child died WITHOUT the
+      stop hook firing (crash / missed hook) is no longer swept by re-init; it
+      lingers until the @monitor stall nudge or an explicit stop. Acceptable
+      backstop — the monitor and stop paths still retire it.
     """
-    cur_pid, _cur_start = current_process_identity()
+    cur_pid, cur_start = current_process_identity()
     retired = 0
     for swarm in board.running_swarms():
         preserved = 0
@@ -151,6 +172,9 @@ def _recover_after_restart(board: Board) -> int:
             owner = board.member_owner(swarm["id"], member["name"])
             if owner is not None:
                 owner_pid, owner_start = owner
+                if owner_pid == cur_pid and owner_start == cur_start:
+                    preserved += 1
+                    continue
                 if owner_pid != cur_pid and process_is_alive(owner_pid, owner_start):
                     preserved += 1
                     continue
