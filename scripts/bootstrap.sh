@@ -78,4 +78,12 @@ else
   exit 1
 fi
 
+echo "==> pane tabs logic test (Node, stubbed SDK)"
+if command -v node >/dev/null 2>&1; then
+  node "$REPO_ROOT/tests-js/pane_tabs.test.mjs"
+else
+  echo "bootstrap: node is required for the pane tabs logic test" >&2
+  exit 1
+fi
+
 echo "==> bootstrap OK (runtime: $RUNTIME_DIR, sha: $HERMES_SHA)"

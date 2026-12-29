@@ -1,4 +1,5 @@
-// hermes-swarm Desktop pane (optional, read-only) with live swarm animation.
+// hermes-swarm Desktop pane (optional, read-only): Antigravity-style
+// Board / Members / Graph tabs over a live animated swarm stage.
 //
 // Public Desktop Plugin SDK only: imports from @hermes/plugin-sdk, react and
 // react/jsx-runtime; no JSX (the disk file loads uncompiled), no DOM patching,
@@ -16,6 +17,16 @@
 //   - When no swarm is running, the animation ticker is stopped and torn down,
 //     so the idle pane costs no animation timers. (The existing read-only board
 //     poll still runs while the pane is mounted.)
+//
+// Three switchable tabs (v0.3.0), all derived from the same read-only /board
+// response (posts / roster / mentions) — no backend change, no new writes:
+//   - Board:   posts with author / recipients / #seq / time, text Search,
+//              member Filter, Follow auto-select, and a "New" unread divider.
+//   - Members: coordinator first, workers grouped Active / Standing by /
+//              Retired, with role / state / model / latest #seq / snippet.
+//   - Graph:   weighted directed mention graph with replay (step / play / Live).
+// New motion (graph replay auto-play) is gated by prefers-reduced-motion and
+// torn down when idle; the existing animation ticker lifecycle is unchanged.
 //
 // VERIFICATION CAVEAT: the pure animation state logic below is covered in Node
 // by tests-js/animations.test.mjs; the Electron SVG/CSS pixel render is NOT
@@ -432,6 +443,289 @@ export function createSwarmAnimator(options) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v0.3.0 — Antigravity-style Board / Members / Graph tabs.
+//
+// Everything below is PURE logic derived only from the read-only
+// GET /api/plugins/hermes-swarm/board response (posts / roster / mentions).
+// No backend change, no new writes, no Hermes core import. The animated swarm
+// stage above is untouched; these helpers power the three switchable tabs.
+// ---------------------------------------------------------------------------
+
+export const PANE_TABS = ['board', 'members', 'graph']
+// The board API caps `limit` at 200; the pane loads the latest window once and
+// derives Board / Members / Graph (incl. replay) from it. Disclosed in README.
+export const BOARD_WINDOW_LIMIT = 200
+export const REPLAY_STEP_MS = 700
+
+export function normalizeTab(tab) {
+  return PANE_TABS.indexOf(tab) >= 0 ? tab : 'board'
+}
+
+export function switchTab(current, target) {
+  return normalizeTab(target)
+}
+
+export function cycleTab(current, delta) {
+  const n = PANE_TABS.length
+  const idx = PANE_TABS.indexOf(normalizeTab(current))
+  const step = Number(delta) || 0
+  return PANE_TABS[((idx + step) % n + n) % n]
+}
+
+function seqOf(post) {
+  return Number(post && post.seq) || 0
+}
+
+function stripAt(name) {
+  return String(name || '').replace(/^@/, '').trim()
+}
+
+function mentionNames(post) {
+  const raw = Array.isArray(post && post.mentions) ? post.mentions : []
+  return raw.map((m) => stripAt(m)).filter(Boolean)
+}
+
+export function sortPostsAscending(posts) {
+  return (Array.isArray(posts) ? posts : [])
+    .filter((post) => post && typeof post.seq !== 'undefined')
+    .slice()
+    .sort((a, b) => seqOf(a) - seqOf(b))
+}
+
+export function newestSeq(posts) {
+  return sortPostsAscending(posts).reduce((max, post) => Math.max(max, seqOf(post)), 0)
+}
+
+export function postMatchesSearch(post, query) {
+  const q = String(query || '').trim().toLowerCase()
+  if (!q) return true
+  const text = String((post && post.text) || '').toLowerCase()
+  const author = String((post && post.author) || '').toLowerCase()
+  if (text.includes(q) || author.includes(q)) return true
+  return mentionNames(post).some((m) => m.toLowerCase().includes(q))
+}
+
+export function postMatchesMember(post, member) {
+  const m = stripAt(member)
+  if (!m) return true
+  if (String((post && post.author) || '') === m) return true
+  return mentionNames(post).includes(m)
+}
+
+export function filterBoardPosts(posts, options) {
+  const opts = options || {}
+  return sortPostsAscending(posts).filter(
+    (post) => postMatchesSearch(post, opts.search) && postMatchesMember(post, opts.member)
+  )
+}
+
+// Index of the first post newer than lastViewedSeq (the "New" divider goes
+// before it). Returns -1 when nothing is unread.
+export function unreadDividerIndex(posts, lastViewedSeq) {
+  const asc = sortPostsAscending(posts)
+  const viewed = Number(lastViewedSeq) || 0
+  for (let i = 0; i < asc.length; i += 1) {
+    if (seqOf(asc[i]) > viewed) return i
+  }
+  return -1
+}
+
+export function deriveBoardView(posts, options) {
+  const opts = options || {}
+  const filtered = filterBoardPosts(posts, opts)
+  const follow = Boolean(opts.follow)
+  const newest = filtered.length ? seqOf(filtered[filtered.length - 1]) : 0
+  const selectedSeq = follow && filtered.length
+    ? newest
+    : (opts.selectedSeq != null ? opts.selectedSeq : null)
+  const dividerIndex = unreadDividerIndex(filtered, opts.lastViewedSeq)
+  return {
+    posts: filtered,
+    follow,
+    selectedSeq,
+    newestSeq: newest,
+    dividerIndex,
+    hasUnread: dividerIndex >= 0
+  }
+}
+
+export function memberGroup(state) {
+  if (state === 'active') return 'active'
+  if (state === 'waiting') return 'standingBy'
+  if (state === 'stopped' || state === 'killed') return 'retired'
+  return 'standingBy'
+}
+
+export function latestPostBy(posts, name) {
+  const target = String(name || '')
+  let latest = null
+  for (const post of sortPostsAscending(posts)) {
+    if (String(post.author || '') === target) latest = post
+  }
+  return latest
+}
+
+export function snippet(text, maxLength) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim()
+  const limit = Number(maxLength) > 0 ? Number(maxLength) : 80
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat
+}
+
+export function memberRow(member, posts) {
+  const latest = latestPostBy(posts, member.name)
+  return {
+    name: String(member.name || ''),
+    role: String(member.role || 'worker'),
+    state: String(member.state || 'unknown'),
+    grp: member.grp || '',
+    model: member.model_pin ? String(member.model_pin) : 'inherited',
+    model_pin: member.model_pin || '',
+    worktree_mode: member.worktree_mode || '',
+    branch: member.branch || '',
+    latestSeq: latest ? seqOf(latest) : null,
+    lastSnippet: latest ? snippet(latest.text, 80) : ''
+  }
+}
+
+export function deriveMembersView(roster, posts, options) {
+  const opts = options || {}
+  const search = String(opts.search || '').trim().toLowerCase()
+  const members = (Array.isArray(roster) ? roster : []).filter((m) => m && m.name)
+  let coordinator = null
+  const workers = []
+  for (const member of members) {
+    if (String(member.name) === 'coordinator' || String(member.role) === 'coordinator') {
+      coordinator = memberRow(member, posts)
+    } else {
+      workers.push(member)
+    }
+  }
+  if (!coordinator) {
+    // The coordinator is the parent conversation, not a member row; synthesize
+    // its row from the board so it still leads the Members list.
+    const latest = latestPostBy(posts, 'coordinator')
+    coordinator = {
+      name: 'coordinator',
+      role: 'coordinator',
+      state: 'coordinator',
+      grp: '',
+      model: 'inherited',
+      model_pin: '',
+      worktree_mode: '',
+      branch: '',
+      latestSeq: latest ? seqOf(latest) : null,
+      lastSnippet: latest ? snippet(latest.text, 80) : '',
+      synthesized: true
+    }
+  }
+  const matches = (row) => !search
+    || row.name.toLowerCase().includes(search)
+    || row.role.toLowerCase().includes(search)
+  const groups = { active: [], standingBy: [], retired: [] }
+  for (const member of workers) {
+    const row = memberRow(member, posts)
+    if (!matches(row)) continue
+    groups[memberGroup(row.state)].push(row)
+  }
+  return {
+    coordinator: matches(coordinator) ? coordinator : null,
+    groups,
+    search
+  }
+}
+
+export function graphNodeNames(roster, posts, mentions) {
+  const names = []
+  const seen = new Set()
+  const add = (raw) => {
+    const name = stripAt(raw)
+    if (name && !seen.has(name)) {
+      seen.add(name)
+      names.push(name)
+    }
+  }
+  add('coordinator')
+  for (const member of (Array.isArray(roster) ? roster : [])) {
+    if (member && member.name) add(member.name)
+  }
+  for (const post of sortPostsAscending(posts)) add(post.author)
+  for (const item of (Array.isArray(mentions) ? mentions : [])) {
+    const edge = parseMentionEdge(item && item.edge)
+    if (edge) {
+      add(edge.from)
+      add(edge.to)
+    }
+  }
+  return names
+}
+
+// Accumulate directed mention edges from a run of posts (replay).
+export function edgesFromPosts(posts) {
+  const counts = {}
+  for (const post of sortPostsAscending(posts)) {
+    const from = String(post.author || 'coordinator')
+    for (const to of mentionNames(post)) {
+      const key = `${from}->${to}`
+      counts[key] = (counts[key] || 0) + 1
+    }
+  }
+  return Object.keys(counts).sort().map((key) => {
+    const parts = key.split('->')
+    return { id: key, from: parts[0], to: parts[1], count: counts[key] }
+  })
+}
+
+// Full-board accumulated edges from the API mention summary (Live mode).
+export function edgesFromMentions(mentions) {
+  const out = []
+  for (const item of (Array.isArray(mentions) ? mentions : [])) {
+    const edge = parseMentionEdge(item && item.edge)
+    if (!edge) continue
+    out.push({
+      id: `${edge.from}->${edge.to}`,
+      from: edge.from,
+      to: edge.to,
+      count: Number(item.count) || 1
+    })
+  }
+  return out
+}
+
+export function clampReplayCursor(cursor, total) {
+  const t = Math.max(0, Number(total) || 0)
+  const c = Math.round(Number(cursor) || 0)
+  return Math.max(0, Math.min(t, c))
+}
+
+export function stepReplayCursor(cursor, delta, total) {
+  return clampReplayCursor((Number(cursor) || 0) + (Number(delta) || 0), total)
+}
+
+export function deriveGraphView(posts, roster, mentions, replay) {
+  const asc = sortPostsAscending(posts)
+  const total = asc.length
+  const r = replay || {}
+  const mode = r.mode === 'replay' ? 'replay' : 'live'
+  const cursor = clampReplayCursor(r.cursor, total)
+  const names = graphNodeNames(roster, posts, mentions)
+  const nodes = layoutSwarmNodes(names.map((name) => ({ name })), { width: 240, height: 200 })
+  const edges = mode === 'live'
+    ? edgesFromMentions(mentions)
+    : edgesFromPosts(asc.slice(0, cursor))
+  return {
+    mode,
+    cursor,
+    total,
+    applied: mode === 'live' ? total : cursor,
+    atStart: cursor <= 0,
+    atEnd: cursor >= total,
+    nodes,
+    edges,
+    currentPost: mode === 'replay' && cursor > 0 ? asc[cursor - 1] : null
+  }
+}
+
 const SWARM_ANIMATION_CSS = `
 .hs-swarm-stage {
   border: 1px solid var(--ui-stroke-secondary, rgba(148, 163, 184, 0.25));
@@ -728,10 +1022,354 @@ function SwarmStage(props) {
   }, 'hs-swarm-stage-wrap')
 }
 
+const SWARM_TABS_CSS = `
+.hs-swarm-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--ui-stroke-secondary, rgba(148,163,184,0.25)); padding-bottom: 4px; }
+.hs-swarm-tab { flex: 1; padding: 4px 6px; font-size: 12px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--ui-text-tertiary, #94a3b8); cursor: pointer; }
+.hs-swarm-tab-active { color: var(--ui-text-primary, #e2e8f0); border-color: var(--ui-stroke-secondary, rgba(148,163,184,0.35)); background: color-mix(in srgb, var(--ui-accent, #38bdf8) 12%, transparent); }
+.hs-swarm-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.hs-swarm-input, .hs-swarm-select { background: transparent; border: 1px solid var(--ui-stroke-secondary, rgba(148,163,184,0.35)); border-radius: 6px; color: var(--ui-text-primary, #e2e8f0); padding: 3px 6px; font-size: 12px; min-width: 0; }
+.hs-swarm-input { flex: 1; }
+.hs-swarm-btn { border: 1px solid var(--ui-stroke-secondary, rgba(148,163,184,0.35)); background: transparent; color: var(--ui-text-secondary, #cbd5e1); border-radius: 6px; padding: 3px 7px; font-size: 12px; cursor: pointer; }
+.hs-swarm-btn-on { color: var(--ui-accent, #38bdf8); border-color: var(--ui-accent, #38bdf8); }
+.hs-swarm-btn:disabled { opacity: 0.45; cursor: default; }
+.hs-swarm-divider { display: flex; align-items: center; gap: 6px; color: var(--ui-accent, #38bdf8); font-size: 11px; margin: 4px 0; }
+.hs-swarm-divider::before, .hs-swarm-divider::after { content: ''; flex: 1; height: 1px; background: color-mix(in srgb, var(--ui-accent, #38bdf8) 45%, transparent); }
+.hs-swarm-post { border-bottom: 1px solid var(--ui-stroke-secondary, rgba(148,163,184,0.2)); padding: 4px 2px; cursor: pointer; }
+.hs-swarm-post-selected { background: color-mix(in srgb, var(--ui-accent, #38bdf8) 10%, transparent); border-radius: 6px; }
+.hs-swarm-post-meta { color: var(--ui-text-tertiary, #94a3b8); font-size: 11px; }
+.hs-swarm-post-text { color: var(--ui-text-secondary, #cbd5e1); white-space: pre-wrap; word-break: break-word; }
+.hs-swarm-group-header { color: var(--ui-text-tertiary, #94a3b8); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; margin-top: 6px; }
+.hs-swarm-member-row { padding: 3px 2px; border-bottom: 1px solid var(--ui-stroke-secondary, rgba(148,163,184,0.15)); }
+.hs-swarm-member-head { color: var(--ui-text-secondary, #cbd5e1); font-size: 12px; }
+.hs-swarm-member-name { color: var(--ui-text-primary, #e2e8f0); }
+.hs-swarm-member-state, .hs-swarm-member-model, .hs-swarm-member-seq { color: var(--ui-text-tertiary, #94a3b8); }
+.hs-swarm-member-snippet { color: var(--ui-text-tertiary, #94a3b8); font-size: 11px; }
+.hs-swarm-graph-edge { stroke: var(--ui-accent, #38bdf8); fill: none; }
+.hs-swarm-graph-edge-live { stroke-dasharray: 4 3; animation: hs-swarm-dash 0.7s linear infinite; }
+.hs-swarm-arrow-head { fill: var(--ui-accent, #38bdf8); }
+.hs-swarm-graph-node { fill: color-mix(in srgb, var(--ui-text-primary, #e2e8f0) 12%, transparent); stroke: var(--ui-text-tertiary, #94a3b8); stroke-width: 1.4; }
+.hs-swarm-graph-count { fill: var(--ui-text-secondary, #cbd5e1); font-size: 7px; text-anchor: middle; }
+.hs-swarm-replay-status { color: var(--ui-text-tertiary, #94a3b8); font-size: 11px; }
+@media (prefers-reduced-motion: reduce) {
+  .hs-swarm-graph-edge-live { animation: none !important; }
+  .hs-swarm-tabs *, .hs-swarm-graph * { transition: none !important; }
+}
+`
+
+function formatPostTime(createdAt) {
+  const n = Number(createdAt)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  const ms = n < 1e12 ? n * 1000 : n
+  try {
+    return new Date(ms).toISOString().slice(11, 19)
+  } catch (err) {
+    return ''
+  }
+}
+
+function TabBar(props) {
+  const tab = props.tab
+  const onSelect = props.onSelect
+  const labels = { board: 'Board', members: 'Members', graph: 'Graph' }
+  return jsxs('div', {
+    className: 'hs-swarm-tabs',
+    role: 'tablist',
+    children: PANE_TABS.map((t) => jsx('button', {
+      role: 'tab',
+      'aria-selected': t === tab,
+      className: `hs-swarm-tab${t === tab ? ' hs-swarm-tab-active' : ''}`,
+      onClick: () => onSelect(switchTab(tab, t)),
+      children: labels[t]
+    }, `tab-${t}`))
+  }, 'hs-swarm-tabbar')
+}
+
+function BoardTab(props) {
+  const view = deriveBoardView(props.posts, {
+    search: props.search,
+    member: props.member,
+    follow: props.follow,
+    lastViewedSeq: props.lastViewedSeq
+  })
+  const memberNames = []
+  const seen = new Set(['coordinator'])
+  memberNames.push('coordinator')
+  for (const m of (Array.isArray(props.roster) ? props.roster : [])) {
+    if (m && m.name && !seen.has(m.name)) {
+      seen.add(m.name)
+      memberNames.push(m.name)
+    }
+  }
+  const rows = []
+  view.posts.forEach((post, index) => {
+    if (index === view.dividerIndex) {
+      rows.push(jsx('div', { className: 'hs-swarm-divider', children: 'New' }, 'unread-divider'))
+    }
+    const seq = seqOf(post)
+    const recipients = mentionNames(post).map((m) => `@${m}`).join(' ')
+    const time = formatPostTime(post.created_at)
+    const selected = view.selectedSeq != null && seq === view.selectedSeq
+    rows.push(jsx('div', {
+      className: `hs-swarm-post${selected ? ' hs-swarm-post-selected' : ''}`,
+      onClick: () => props.onMarkRead(seq),
+      children: jsxs('div', {
+        children: [
+          jsx('div', {
+            className: 'hs-swarm-post-meta',
+            children: `#${seq} ${post.author}`
+              + (recipients ? ` → ${recipients}` : '')
+              + (time ? ` · ${time}` : '')
+          }),
+          jsx('div', { className: 'hs-swarm-post-text', children: post.text })
+        ]
+      })
+    }, `post-${seq}`))
+  })
+  return jsxs('div', {
+    className: 'flex flex-col gap-2',
+    children: [
+      jsxs('div', {
+        className: 'hs-swarm-controls',
+        children: [
+          jsx('input', {
+            className: 'hs-swarm-input',
+            type: 'text',
+            value: props.search,
+            placeholder: 'Search posts…',
+            onChange: (e) => props.onSearch(e.target.value)
+          }, 'board-search'),
+          jsxs('select', {
+            className: 'hs-swarm-select',
+            value: props.member,
+            onChange: (e) => props.onMember(e.target.value),
+            children: [jsx('option', { value: '', children: 'All members' }, 'opt-all')]
+              .concat(memberNames.map((name) => jsx('option', { value: name, children: `@${name}` }, `opt-${name}`)))
+          }, 'board-member-filter'),
+          jsx('button', {
+            className: `hs-swarm-btn${props.follow ? ' hs-swarm-btn-on' : ''}`,
+            onClick: () => props.onFollow(!props.follow),
+            children: props.follow ? 'Follow: on' : 'Follow: off'
+          }, 'board-follow')
+        ]
+      }),
+      jsxs('div', {
+        children: rows.length
+          ? rows
+          : [jsx('div', { key: 'empty', className: 'text-(--ui-text-tertiary)', children: 'no posts match' })]
+      })
+    ]
+  }, 'board-tab')
+}
+
+function MemberRowView(props) {
+  const row = props.row
+  return jsxs('div', {
+    className: `hs-swarm-member-row hs-swarm-state-${row.state}`,
+    children: [
+      jsxs('div', {
+        className: 'hs-swarm-member-head',
+        children: [
+          jsx('span', { className: 'hs-swarm-member-name', children: `@${row.name}` }),
+          jsx('span', { className: 'hs-swarm-member-state', children: ` [${row.state}]` }),
+          jsx('span', { children: ` ${row.role}` }),
+          jsx('span', { className: 'hs-swarm-member-model', children: ` · ${row.model}` }),
+          row.latestSeq != null
+            ? jsx('span', { className: 'hs-swarm-member-seq', children: ` · #${row.latestSeq}` })
+            : null
+        ]
+      }),
+      row.lastSnippet
+        ? jsx('div', { className: 'hs-swarm-member-snippet', children: row.lastSnippet })
+        : null
+    ]
+  }, `member-${row.name}`)
+}
+
+function MembersTab(props) {
+  const view = deriveMembersView(props.roster, props.posts, { search: props.search })
+  const groupDefs = [
+    ['active', 'Active'],
+    ['standingBy', 'Standing by'],
+    ['retired', 'Retired']
+  ]
+  const sections = []
+  if (view.coordinator) {
+    sections.push(jsx(MemberRowView, { row: view.coordinator }, 'coordinator'))
+  }
+  for (const [key, label] of groupDefs) {
+    const rows = view.groups[key]
+    sections.push(jsx('div', {
+      className: 'hs-swarm-group-header',
+      children: `${label} (${rows.length})`
+    }, `header-${key}`))
+    if (rows.length) {
+      for (const row of rows) sections.push(jsx(MemberRowView, { row }, `row-${row.name}`))
+    } else {
+      sections.push(jsx('div', {
+        className: 'text-(--ui-text-tertiary)',
+        children: 'none'
+      }, `empty-${key}`))
+    }
+  }
+  return jsxs('div', {
+    className: 'flex flex-col gap-1',
+    children: [
+      jsx('div', {
+        className: 'hs-swarm-controls',
+        children: [jsx('input', {
+          className: 'hs-swarm-input',
+          type: 'text',
+          value: props.search,
+          placeholder: 'Search members…',
+          onChange: (e) => props.onSearch(e.target.value)
+        }, 'member-search')]
+      }),
+      jsxs('div', { children: sections })
+    ]
+  }, 'members-tab')
+}
+
+function GraphSVG(props) {
+  const view = props.view
+  const positions = {}
+  for (const node of view.nodes) positions[node.name] = node
+  const pointFor = (name) => positions[stripAt(name)] || { x: 120, y: 100 }
+  const children = []
+  children.push(jsx('defs', {
+    children: jsx('marker', {
+      id: 'hs-swarm-arrow',
+      viewBox: '0 0 8 8',
+      refX: 7,
+      refY: 4,
+      markerWidth: 5,
+      markerHeight: 5,
+      orient: 'auto-start-reverse',
+      children: jsx('path', { d: 'M0,0 L8,4 L0,8 z', className: 'hs-swarm-arrow-head' })
+    }, 'marker')
+  }, 'defs'))
+  for (const edge of view.edges) {
+    const start = pointFor(edge.from)
+    const end = pointFor(edge.to)
+    if (start.x === end.x && start.y === end.y) continue
+    const dx = end.x - start.x
+    const dy = end.y - start.y
+    const len = Math.sqrt(dx * dx + dy * dy) || 1
+    const ux = dx / len
+    const uy = dy / len
+    const x1 = start.x + ux * 10
+    const y1 = start.y + uy * 10
+    const x2 = end.x - ux * 12
+    const y2 = end.y - uy * 12
+    const width = Math.min(4, 1 + (edge.count - 1) * 0.6)
+    const liveClass = props.playing && !props.reducedMotion ? ' hs-swarm-graph-edge-live' : ''
+    children.push(jsx('line', {
+      x1, y1, x2, y2,
+      className: `hs-swarm-graph-edge${liveClass}`,
+      style: { strokeWidth: width, opacity: Math.min(1, 0.4 + edge.count * 0.15) },
+      markerEnd: 'url(#hs-swarm-arrow)'
+    }, `gedge-${edge.id}`))
+    children.push(jsx('text', {
+      x: (x1 + x2) / 2,
+      y: (y1 + y2) / 2,
+      className: 'hs-swarm-graph-count',
+      children: String(edge.count)
+    }, `gcount-${edge.id}`))
+  }
+  for (const node of view.nodes) {
+    const point = pointFor(node.name)
+    children.push(jsxs('g', {
+      transform: `translate(${point.x} ${point.y})`,
+      children: [
+        jsx('circle', { cx: 0, cy: 0, r: 8, className: 'hs-swarm-graph-node' }),
+        jsx('text', { x: 0, y: 20, className: 'hs-swarm-label', children: shortName(node.name, 11) }),
+        jsx('title', { children: `@${node.name}` })
+      ]
+    }, `gnode-${node.name}`))
+  }
+  return jsxs('svg', {
+    viewBox: '0 0 240 200',
+    className: 'hs-swarm-canvas',
+    role: 'img',
+    'aria-label': 'Who mentioned whom',
+    children
+  }, 'graph-svg')
+}
+
+function GraphTab(props) {
+  const view = deriveGraphView(props.posts, props.roster, props.mentions, props.replay)
+  const total = view.total
+  const setReplay = props.onReplay
+  const playing = props.replay.mode === 'replay' && Boolean(props.replay.playing)
+  const step = (delta) => setReplay((r) => ({
+    ...r,
+    mode: 'replay',
+    playing: false,
+    cursor: stepReplayCursor(r.cursor, delta, total)
+  }))
+  const togglePlay = () => setReplay((r) => {
+    const atEnd = r.cursor >= total
+    const startPlaying = !r.playing
+    return {
+      ...r,
+      mode: 'replay',
+      playing: startPlaying,
+      cursor: startPlaying && atEnd ? 0 : r.cursor
+    }
+  })
+  const goLive = () => setReplay({ mode: 'live', cursor: total, playing: false })
+  const status = view.mode === 'live'
+    ? `Live · ${view.edges.length} edges`
+    : `Replay · post ${view.applied}/${total}`
+  return jsxs('div', {
+    className: 'flex flex-col gap-2 hs-swarm-graph',
+    children: [
+      jsxs('div', {
+        className: 'hs-swarm-controls',
+        children: [
+          jsx('button', { className: 'hs-swarm-btn', onClick: () => setReplay({ mode: 'replay', cursor: 0, playing: false }), children: '⏮' }, 'replay-start'),
+          jsx('button', { className: 'hs-swarm-btn', onClick: () => step(-1), disabled: view.atStart && view.mode === 'replay', children: '◀' }, 'replay-back'),
+          jsx('button', {
+            className: `hs-swarm-btn${playing ? ' hs-swarm-btn-on' : ''}`,
+            onClick: togglePlay,
+            disabled: props.reducedMotion,
+            title: props.reducedMotion ? 'auto-play disabled under reduced motion' : 'play / pause',
+            children: playing ? '⏸' : '▶'
+          }, 'replay-play'),
+          jsx('button', { className: 'hs-swarm-btn', onClick: () => step(1), disabled: view.atEnd && view.mode === 'replay', children: '▶▶' }, 'replay-forward'),
+          jsx('button', { className: 'hs-swarm-btn', onClick: () => setReplay({ mode: 'replay', cursor: total, playing: false }), children: '⏭' }, 'replay-end'),
+          jsx('button', {
+            className: `hs-swarm-btn${view.mode === 'live' ? ' hs-swarm-btn-on' : ''}`,
+            onClick: goLive,
+            children: 'Live'
+          }, 'replay-live')
+        ]
+      }),
+      jsx('div', { className: 'hs-swarm-replay-status', children: status }, 'replay-status'),
+      jsx(GraphSVG, { view, playing, reducedMotion: props.reducedMotion }, 'graph-svg'),
+      view.currentPost
+        ? jsx('div', {
+            className: 'hs-swarm-post-text',
+            children: `#${seqOf(view.currentPost)} ${view.currentPost.author}: ${view.currentPost.text}`
+          }, 'replay-current')
+        : null
+    ]
+  }, 'graph-tab')
+}
+
 function SwarmPane() {
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
   const [animation, setAnimation] = useState(null)
+  const [tab, setTab] = useState('board')
+  const [boardSearch, setBoardSearch] = useState('')
+  const [memberFilter, setMemberFilter] = useState('')
+  const [follow, setFollow] = useState(true)
+  const [lastViewedSeq, setLastViewedSeq] = useState(0)
+  const [memberSearch, setMemberSearch] = useState('')
+  const [replay, setReplay] = useState({ mode: 'live', cursor: 0, playing: false })
+
+  const posts = data && Array.isArray(data.posts) ? data.posts : []
+  const newest = newestSeq(posts)
 
   useEffect(() => {
     let alive = true
@@ -751,7 +1389,7 @@ function SwarmPane() {
     const load = async () => {
       if (!restClient) return
       try {
-        const answer = await restClient('/board?limit=50')
+        const answer = await restClient(`/board?limit=${BOARD_WINDOW_LIMIT}`)
         if (!alive) return
         const next = animator.update(answer)
         setData(answer)
@@ -775,6 +1413,40 @@ function SwarmPane() {
     }
   }, [])
 
+  // Follow auto-marks the newest post read; with Follow off, newer posts stay
+  // unread behind the "New" divider until the viewer catches up.
+  useEffect(() => {
+    if (follow && newest > 0) setLastViewedSeq(newest)
+  }, [follow, newest])
+
+  const paneWin = typeof window !== 'undefined' ? window : null
+  const reducedMotion = animation
+    ? Boolean(animation.reducedMotion)
+    : prefersReducedMotion(paneWin)
+  const graphTotal = sortPostsAscending(posts).length
+
+  // Graph replay auto-play is a NEW timer: it only runs while actually playing
+  // in replay mode on the Graph tab, never under reduced motion, and is torn
+  // down on pause / reaching the end / leaving the tab / unmount. The existing
+  // animation ticker lifecycle above is unchanged.
+  useEffect(() => {
+    if (tab !== 'graph') return undefined
+    if (replay.mode !== 'replay' || !replay.playing) return undefined
+    if (reducedMotion) return undefined
+    if (replay.cursor >= graphTotal) return undefined
+    const win = typeof window !== 'undefined' ? window : null
+    if (!win || typeof win.setInterval !== 'function') return undefined
+    const id = win.setInterval(() => {
+      setReplay((r) => {
+        const next = stepReplayCursor(r.cursor, 1, graphTotal)
+        return { ...r, cursor: next, playing: next < graphTotal }
+      })
+    }, REPLAY_STEP_MS)
+    return () => {
+      if (win && typeof win.clearInterval === 'function') win.clearInterval(id)
+    }
+  }, [tab, replay.mode, replay.playing, graphTotal, reducedMotion])
+
   if (error && !data) {
     return jsx('div', {
       className: 'p-3 text-sm text-(--ui-text-tertiary)',
@@ -789,47 +1461,6 @@ function SwarmPane() {
   }
 
   const anim = animation || deriveAnimationState(null, data, { reducedMotion: false })
-  const nodesByName = {}
-  for (const node of anim.nodes || []) nodesByName[node.name] = node
-
-  const posts = (data.posts || []).map((post) =>
-    jsx('div', {
-      key: post.seq,
-      className: 'border-b border-(--ui-stroke-secondary) py-1',
-      children: jsxs('div', {
-        children: [
-          jsx('span', {
-            className: 'text-(--ui-accent)',
-            children: `#${post.seq} ${post.author}: `
-          }),
-          jsx('span', { children: post.text })
-        ]
-      })
-    }, `post-${post.seq}`)
-  )
-
-  const roster = (data.roster || []).map((member) => {
-    const node = nodesByName[member.name]
-    const badge = node && node.motion !== 'static' && node.motion !== 'dim' && node.motion !== 'gone'
-      ? ` ·${node.motion}`
-      : ''
-    return jsx('div', {
-      key: member.name,
-      className: `py-0.5 hs-swarm-roster-row hs-swarm-state-${member.state}`,
-      children: `@${member.name} [${member.state}] ${member.role}${badge}`
-        + (member.grp ? ` group=${member.grp}` : '')
-        + (member.model_pin ? ` model=${member.model_pin}` : '')
-        + (member.worktree_mode === 'branch' ? ` branch=${member.branch || '?'}` : '')
-    }, `member-${member.name}`)
-  })
-
-  const mentions = (data.mentions || []).map((edge) =>
-    jsx('div', {
-      key: edge.edge,
-      className: 'py-0.5 text-(--ui-text-tertiary)',
-      children: `${edge.edge} (${edge.count})`
-    }, `mention-${edge.edge}`)
-  )
 
   const activityItems = []
   for (const flow of (anim.flows || []).slice(-3)) {
@@ -853,9 +1484,42 @@ function SwarmPane() {
   const liveCount = (anim.nodes || []).filter((node) => node.state === 'active').length
   const waitingCount = (anim.nodes || []).filter((node) => node.state === 'waiting').length
 
+  let tabContent
+  if (tab === 'members') {
+    tabContent = jsx(MembersTab, {
+      roster: data.roster,
+      posts: data.posts,
+      search: memberSearch,
+      onSearch: setMemberSearch
+    }, 'members')
+  } else if (tab === 'graph') {
+    tabContent = jsx(GraphTab, {
+      posts: data.posts,
+      roster: data.roster,
+      mentions: data.mentions,
+      replay,
+      onReplay: setReplay,
+      reducedMotion
+    }, 'graph')
+  } else {
+    tabContent = jsx(BoardTab, {
+      posts: data.posts,
+      roster: data.roster,
+      search: boardSearch,
+      onSearch: setBoardSearch,
+      member: memberFilter,
+      onMember: setMemberFilter,
+      follow,
+      onFollow: setFollow,
+      lastViewedSeq,
+      onMarkRead: (seq) => setLastViewedSeq((v) => Math.max(v, seq))
+    }, 'board')
+  }
+
   return jsxs('div', {
     className: 'flex h-full flex-col gap-2 overflow-auto p-3 text-sm',
     children: [
+      jsx('style', { children: SWARM_TABS_CSS }, 'hs-swarm-tabs-css'),
       jsxs('div', {
         children: [
           jsx('div', {
@@ -879,25 +1543,17 @@ function SwarmPane() {
         ]
       }),
       jsx(SwarmStage, { data, anim }, 'stage'),
-      jsx('div', { className: 'font-medium pt-2', children: `Roster (${(data.roster || []).length})` }),
-      jsxs('div', { children: roster }),
-      jsx('div', { className: 'font-medium pt-2', children: 'Live flow' }),
       jsxs('div', {
         className: 'text-(--ui-text-tertiary)',
         children: activityItems.length
           ? activityItems
           : [jsx('div', { key: 'calm', children: anim.animationEnabled ? 'listening for posts and mentions…' : 'animation idle' })]
       }),
+      jsx(TabBar, { tab, onSelect: setTab }, 'tabbar'),
+      tabContent,
       jsx('div', {
-        className: 'font-medium pt-2',
-        children: `Board (${data.posts.length} posts, ${data.pending_deliveries} queued deliveries)`
-      }),
-      jsxs('div', { children: posts }),
-      jsx('div', { className: 'font-medium pt-2', children: 'Mention graph' }),
-      jsxs('div', {
-        children: mentions.length
-          ? mentions
-          : [jsx('div', { key: 'none', className: 'text-(--ui-text-tertiary)', children: 'no mentions yet' })]
+        className: 'text-(--ui-text-tertiary)',
+        children: `${(data.posts || []).length} posts in window · ${data.pending_deliveries} queued deliveries`
       })
     ]
   })

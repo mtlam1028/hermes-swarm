@@ -7,7 +7,11 @@ mentions route to wake/steer deliveries, a `@verifier` checks 2–4 workers, a
 deterministic `@monitor` posts a stall nudge, and `kill` is a permanent
 tombstone. MIT licensed. **0.2.0** adds an optional kanban card bridge
 (`/swarm --card`, `swarm_admin sync`) and fixes a recovery↔handoff race that
-could orphan workers on a same-process hot-reload.
+could orphan workers on a same-process hot-reload. **0.3.0** upgrades the
+optional Desktop pane to Antigravity-style **Board / Members / Graph** tabs
+(search / member-filter / follow / unread-divider, coordinator-first member
+grouping, and a weighted mention graph with step/play/Live replay) while keeping
+the animated swarm stage and all core swarm behaviour unchanged.
 
 > **Scope note (honest):** this is a small, transparent coordinator plugin, not
 > a replacement for the richer `swarm-board` plugin (bwotec/hermes-swarm) in the
@@ -58,7 +62,8 @@ hermes plugins remove hermes-swarm
 
 The Desktop half (`desktop/plugin.js`) is opt-in (`defaultEnabled: false`) and
 separately toggled in **Capabilities → Plugins**; the terminal-only plugin works
-without it.
+without it. Since 0.3.0 it shows the animated swarm stage plus three switchable
+tabs — **Board**, **Members**, **Graph** — described below.
 
 ## Use
 
@@ -114,6 +119,37 @@ not an agent-loop tool, so there is no nested-call seam. Comments are
 intact (the binding is durable; retry with `action=sync`). Decision rule: use a
 swarm for live multi-worker coordination; bind it to a card with `--card` when
 the result must persist and be independently judged.
+
+### Desktop pane: Board / Members / Graph (0.3.0)
+
+The opt-in Desktop pane keeps the existing animated swarm stage (ACTIVE pulse +
+orbit, WAITING breathe, message-flow dots, transition rings) and adds three
+switchable tabs. Every tab is derived **only** from the read-only
+`GET /api/plugins/hermes-swarm/board` response (posts / roster / mentions) — no
+backend change, no new writes, no Hermes core import.
+
+- **Board** — posts with author, recipients (mentions), `#seq` and time; a text
+  **Search** (matches text / author / mentions), a **member Filter** (posts
+  authored-by OR mentioning that member), a **Follow** toggle that auto-selects
+  the newest post, and a **"New" unread divider** placed before the first post
+  newer than the last-viewed seq. Clicking a post marks it read.
+- **Members** — coordinator first, then workers grouped **Active / Standing by /
+  Retired** (from member state). Each row shows name, role, state, model
+  (`model_pin` or `inherited`), latest post `#seq` and a last-posted snippet, with
+  a **Search members** box (name or role). The coordinator is the parent
+  conversation, not a member row, so its row is synthesized from board posts.
+- **Graph** — an SVG mention graph: member nodes with directed edges weighted by
+  post count. **Replay** steps forward/back through the loaded posts in ascending
+  `#seq`, accumulating edges incrementally; **play/pause** auto-advances; **Live**
+  returns to the full current graph. Auto-play is a new timer gated by
+  `prefers-reduced-motion` (manual stepping still works) and torn down when
+  paused / at the end / off the tab / unmounted. The existing animation ticker
+  lifecycle is unchanged.
+
+The pane loads the latest **200-post window** (the API caps `limit` at 200);
+Board / Members / Graph and replay all operate over that window. See the
+disclosures below for the omitted member-conversation interaction and the
+pixel-render caveat.
 
 ## How it works
 
@@ -252,18 +288,38 @@ the result must persist and be independently judged.
   reply injects a coordinator turn containing the words "You are now the
   COORDINATOR" plus protocol rules. That is the intended, user-initiated
   coordinator turn; it is a prompt-level instruction, not a hidden side effect.
-- **Desktop pane (Phase 4).** Shipped opt-in as `desktop/plugin.js` +
-  `dashboard/plugin_api.py` (`GET /api/plugins/hermes-swarm/board`, read-only).
-  Verified: Node ESM contract load test with stubbed SDK packages
-  (`tests-js/desktop_plugin.test.mjs` — imports the committed bytes, calls
-  `register(ctx)`, asserts the `panes` contribution, placement and rendered
-  element), `hermes plugins validate` desktop-surface check, and the Python route
-  invoked directly against a real `swarm.db` (swarms, posts, roster, mentions).
-  **Not verified:** rendering inside the Electron Desktop app — no Desktop
-  runtime exists in the build environment. **Drop decision:** the pane is
-  optional and droppable — deleting `desktop/` and `dashboard/` leaves the
+- **Desktop pane (Phase 4; 0.3.0 three tabs).** Shipped opt-in as
+  `desktop/plugin.js` + `dashboard/plugin_api.py`
+  (`GET /api/plugins/hermes-swarm/board`, read-only). 0.3.0 keeps the animated
+  swarm stage and adds Board / Members / Graph tabs, all derived from the same
+  read-only board response (no backend change). Verified: Node ESM contract load
+  test with stubbed SDK packages (`tests-js/desktop_plugin.test.mjs` — imports the
+  committed bytes, calls `register(ctx)`, asserts the `panes` contribution,
+  placement and rendered element); the unchanged animation state suite
+  (`tests-js/animations.test.mjs`, 11 tests); NEW pure-logic tab tests
+  (`tests-js/pane_tabs.test.mjs` — tab switching, board search / member-filter /
+  follow / unread-divider, members grouping + search, graph replay step / play /
+  Live + edge accumulation); `hermes plugins validate` desktop-surface check; and
+  the Python route invoked directly against a real `swarm.db` (swarms, posts,
+  roster, mentions). **Not verified:** rendering inside the Electron Desktop app
+  — no Desktop runtime exists in the build environment, so SVG/CSS pixel render,
+  tab visuals and graph geometry are NOT runtime-verified; only the pure state
+  logic, timer lifecycle and ESM contract are proven. **Drop decision:** the pane
+  is optional and droppable — deleting `desktop/` and `dashboard/` leaves the
   agent-side plugin fully functional and the catalog capabilities unchanged
   (neither is in `provides_*`).
+- **Omitted SDK interaction: "click a member to open its conversation" (seam
+  gap).** Antigravity opens a member's conversation on click. This pane OMITS
+  that interaction: the public board API exposes no per-member session /
+  conversation id (roster carries name/role/state/grp/model_pin/worktree/branch
+  only), and the public Desktop SDK exposes no conversation-open action for a
+  named swarm member. Fabricating it would require private surfaces, so member
+  rows are read-only. Disclosed rather than faked.
+- **Replay / board window is the latest 200 posts.** The pane fetches
+  `/board?limit=200` (the API caps `limit` at 200); Board, Members and Graph
+  replay all operate over that loaded window, not the full board history. Replay
+  steps ascending `#seq` within the window; older posts beyond the window are not
+  replayable here.
 - **Name collisions.** Repo name collides with `bwotec/hermes-swarm` (catalog
   key `swarm-board`); a future core `/swarm` command (#156407) would collide
   with this plugin's command and in v1.1.1 makes activation raise
@@ -292,7 +348,8 @@ the result must persist and be independently judged.
 | Worker worktree `share`/`branch`; `/swarm land` aborts on conflict | Same, via `git worktree` + `merge --abort` | Needs persistent local checkout (C1) |
 | Product-internal spawn/steer/stop | Hand-off to native `delegate_task` until #177386 lands | Public-SDK seam gap, disclosed |
 | (no kanban equivalent) | Optional `--card` binding + `swarm_admin sync` bounded comments via public `kanban_comment` | Added 0.2.0; best-effort, coordinator-only |
-| Desktop/TUI rendering of the swarm | Minimal opt-in Desktop pane; TUI/CLI show the board through `/swarm board` | Desktop pane not runtime-verified here |
+| Desktop/TUI rendering of the swarm | Opt-in Desktop pane: animated stage + Board / Members / Graph tabs (0.3.0); TUI/CLI show the board through `/swarm board` | Desktop pane not runtime-verified here |
+| Click a member to open its conversation | Omitted — no per-member session id in the public board API and no conversation-open SDK action | Seam gap, disclosed (member rows read-only) |
 
 ## Settings (`config_schema`)
 
@@ -320,8 +377,11 @@ builds a clean Hermes v1.1.1 runtime from the pinned commit
 runs `hermes plugins manifest --check`, `hermes plugins validate . --require-sdk
 --install-deps` and the stdlib `unittest` suite (161 baseline + recovery-race and
 kanban-bridge regressions in `tests/test_recovery_race.py` and
-`tests/test_kanban_bridge.py`), plus the Node desktop-contract and animations
-checks. CI runs the same script.
+`tests/test_kanban_bridge.py`), plus three Node suites run against stubbed SDK
+packages: the desktop-contract load test (`tests-js/desktop_plugin.test.mjs`),
+the animation state logic (`tests-js/animations.test.mjs`, 11 tests) and the
+pane-tabs logic (`tests-js/pane_tabs.test.mjs`, 14 tests — Board / Members /
+Graph). CI runs the same script, so all three Node suites are in the gate.
 
 Manual run against an existing runtime:
 
