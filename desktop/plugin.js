@@ -466,6 +466,149 @@ const STAGE_H = 200
 const CENTER = { x: 120, y: 98 }
 const USER_INGRESS = { x: 24, y: 20 }
 
+// ---- responsive stage geometry (PANE-14: container-driven layout) -----------
+// The stage and graph SVGs used to share one fixed 240x200 coordinate space,
+// so resizing the pane uniformly zoomed a fixed layout (letterboxed) instead
+// of re-laying out. stageGeometry derives the coordinate space from the
+// MEASURED container width: nodes spread with the pane while margins, node
+// sizes and label metrics stay constant. At 240x200 every value equals the
+// legacy constants exactly. Floors keep PANE-1 (stage >= 200px, never
+// collapses); the max height keeps the stage from dominating the pane.
+export const STAGE_MIN_W = 200
+export const STAGE_MIN_H = 200
+export const STAGE_MAX_H = 320
+export const GRAPH_MAX_H = 360
+
+export function stageGeometry(width, height, options) {
+  const opts = options || {}
+  const maxH = Number(opts.maxHeight) > 0 ? Number(opts.maxHeight) : STAGE_MAX_H
+  const measuredW = Number(width)
+  const w = Math.max(STAGE_MIN_W, Math.round(measuredW > 0 ? measuredW : STAGE_W))
+  const measuredH = Number(height)
+  const rawH = measuredH > 0 ? measuredH : w * (STAGE_H / STAGE_W)
+  const h = Math.min(maxH, Math.max(STAGE_MIN_H, Math.round(rawH)))
+  const cx = w / 2
+  const cy = h / 2 - 2
+  const rx = Math.max(40, w / 2 - 38)
+  const ry = Math.max(30, h / 2 - 34)
+  const stagingRx = Math.max(rx + 12, w / 2 - 14)
+  const stagingRy = Math.max(ry + 8, h / 2 - 18)
+  const haloRx = Math.max(20, (rx + stagingRx) / 2 - 2)
+  const haloRy = Math.max(16, Math.min(haloRx, h / 2 - 26))
+  return {
+    width: w,
+    height: h,
+    cx,
+    cy,
+    rx,
+    ry,
+    stagingRx,
+    stagingRy,
+    haloRx,
+    haloRy,
+    userIngress: { x: USER_INGRESS.x, y: USER_INGRESS.y },
+    viewBox: `0 0 ${w} ${h}`
+  }
+}
+
+// rAF-throttled container measurement, pure/injectable like createSwarmAnimator.
+// A ResizeObserver (or window-resize fallback) schedules at most ONE pending
+// animation frame; the frame reads the element's content-box size and reports
+// only actual changes, so dragging the pane edge re-lays out smoothly without
+// a resize storm. attach() measures once synchronously (correct first paint);
+// detach()/dispose() cancel the pending frame, disconnect the observer and
+// remove listeners — no leaks on unmount, tab change or stop. No timers run
+// while nothing resizes, so the idle pane stays animation-timer-free.
+export function createResizeController(options) {
+  const opts = options || {}
+  const onResize = typeof opts.onResize === 'function' ? opts.onResize : () => {}
+  const hasRaf = typeof globalThis.requestAnimationFrame === 'function'
+  const raf = typeof opts.requestAnimationFrame === 'function'
+    ? opts.requestAnimationFrame
+    : (hasRaf ? (fn) => globalThis.requestAnimationFrame(fn) : (fn) => globalThis.setTimeout(fn, 16))
+  const caf = typeof opts.cancelAnimationFrame === 'function'
+    ? opts.cancelAnimationFrame
+    : (hasRaf ? (id) => globalThis.cancelAnimationFrame(id) : (id) => globalThis.clearTimeout(id))
+  const ObserverCtor = typeof opts.ResizeObserver === 'function'
+    ? opts.ResizeObserver
+    : (typeof globalThis.ResizeObserver === 'function' ? globalThis.ResizeObserver : null)
+  const win = opts.win !== undefined ? opts.win : (typeof globalThis.window !== 'undefined' ? globalThis.window : null)
+
+  let target = null
+  let observer = null
+  let winListener = null
+  let pending = null
+  let disposed = false
+  let last = { width: 0, height: 0 }
+
+  function measure() {
+    if (!target) return { width: 0, height: 0 }
+    let width = Number(target.clientWidth) || 0
+    let height = Number(target.clientHeight) || 0
+    if ((!width || !height) && typeof target.getBoundingClientRect === 'function') {
+      try {
+        const rect = target.getBoundingClientRect()
+        if (!width) width = Number(rect && rect.width) || 0
+        if (!height) height = Number(rect && rect.height) || 0
+      } catch (err) { /* detached node */ }
+    }
+    return { width, height }
+  }
+
+  function flush() {
+    pending = null
+    if (disposed || !target) return
+    const size = measure()
+    if (size.width === last.width && size.height === last.height) return
+    last = size
+    onResize(size)
+  }
+
+  function schedule() {
+    if (disposed || pending !== null) return
+    pending = raf(() => { flush() })
+  }
+
+  function detach() {
+    if (pending !== null) { caf(pending); pending = null }
+    if (observer) { observer.disconnect(); observer = null }
+    if (winListener && win && typeof win.removeEventListener === 'function') {
+      win.removeEventListener('resize', winListener)
+    }
+    winListener = null
+    target = null
+    last = { width: 0, height: 0 }
+  }
+
+  function attach(el) {
+    if (disposed) return
+    detach()
+    target = el || null
+    if (!target) return
+    if (ObserverCtor) {
+      observer = new ObserverCtor(() => schedule())
+      observer.observe(target)
+    } else if (win && typeof win.addEventListener === 'function') {
+      winListener = () => schedule()
+      win.addEventListener('resize', winListener)
+    }
+    flush()
+  }
+
+  function dispose() {
+    disposed = true
+    detach()
+  }
+
+  return {
+    attach,
+    detach,
+    dispose,
+    isDisposed: () => disposed,
+    getSize: () => ({ width: last.width, height: last.height })
+  }
+}
+
 // ---- event layer wrapper (BACKEND-1; strictly additive) --------------------
 // deriveAnimationStateCore above is byte-identical to the dashboard IIFE bundle.
 // This wrapper augments its result ONLY when board.events is an array; for an
@@ -643,9 +786,13 @@ export function stagingPoint(name, options) {
 export function buildStageLayout(roster, extraNames, options) {
   const opts = options || {}
   const ctx = opts.ctx || null
-  const positions = { coordinator: { x: CENTER.x, y: CENTER.y } }
+  const geo = opts.geometry || null
+  const center = geo ? { x: geo.cx, y: geo.cy } : CENTER
+  const positions = { coordinator: { x: center.x, y: center.y } }
   const kinds = { coordinator: 'coordinator' }
-  const ring = layoutSwarmNodes(roster)
+  const ring = layoutSwarmNodes(roster, geo
+    ? { width: geo.width, height: geo.height, cx: geo.cx, cy: geo.height / 2, rx: geo.rx, ry: geo.ry }
+    : {})
   for (const item of ring) {
     positions[item.name] = { x: item.x, y: item.y }
     kinds[item.name] = 'member'
@@ -659,12 +806,13 @@ export function buildStageLayout(roster, extraNames, options) {
     if (kind === 'token' || kind === 'broadcast' || kind === 'reserved') continue
     let point
     if (kind === 'user') {
-      point = { x: USER_INGRESS.x, y: USER_INGRESS.y }
+      point = geo ? { x: geo.userIngress.x, y: geo.userIngress.y } : { x: USER_INGRESS.x, y: USER_INGRESS.y }
     } else {
-      point = stagingPoint(name)
+      const stagingOpts = geo ? { cx: geo.cx, cy: geo.cy, rx: geo.stagingRx, ry: geo.stagingRy } : {}
+      point = stagingPoint(name, stagingOpts)
       let tries = 0
       while (placed.some((p) => Math.hypot(p.x - point.x, p.y - point.y) < 16) && tries < 8) {
-        point = stagingPoint(`${name}#${tries}`)
+        point = stagingPoint(`${name}#${tries}`, stagingOpts)
         tries += 1
       }
     }
@@ -676,10 +824,10 @@ export function buildStageLayout(roster, extraNames, options) {
   return { positions, kinds, staged }
 }
 
-export function pointFor(name, layout) {
+export function pointFor(name, layout, fallback) {
   const key = stripAt(name)
   const p = layout && layout.positions ? layout.positions[key] : null
-  return p || { x: CENTER.x, y: CENTER.y }
+  return p || fallback || { x: CENTER.x, y: CENTER.y }
 }
 
 export function recentMentionPairs(posts, n) {
@@ -1196,7 +1344,7 @@ export function stepReplayCursor(cursor, delta, total) {
   return clampReplayCursor((Number(cursor) || 0) + (Number(delta) || 0), total)
 }
 
-export function deriveGraphView(posts, roster, mentions, replay, extra) {
+export function deriveGraphView(posts, roster, mentions, replay, extra, options) {
   const asc = sortPostsAscending(posts)
   const total = asc.length
   const state = replay || {}
@@ -1211,13 +1359,14 @@ export function deriveGraphView(posts, roster, mentions, replay, extra) {
   for (const name of names) {
     if (name !== 'coordinator' && !rosterSet.has(name)) extras.push(name)
   }
-  const layout = buildStageLayout(roster, extras, { ctx })
+  const geo = (options || {}).geometry || null
+  const layout = buildStageLayout(roster, extras, { ctx, geometry: geo })
   const stateByName = {}
   for (const member of (Array.isArray(roster) ? roster : [])) {
     if (member && member.name) stateByName[String(member.name)] = String(member.state || '')
   }
   const nodes = names.map((name) => {
-    const p = layout.positions[name] || CENTER
+    const p = layout.positions[name] || (geo ? { x: geo.cx, y: geo.cy } : CENTER)
     return { name, x: p.x, y: p.y, kind: layout.kinds[name] || classifyTarget(name, ctx), state: stateByName[name] || '' }
   })
   const currentPost = cursor > 0 ? asc[cursor - 1] : null
@@ -1413,6 +1562,8 @@ export function buildStageChildren(anim, board, options) {
   const eventCues = Array.isArray(anim && anim.eventCues) ? anim.eventCues : []
   const animationEnabled = Boolean(anim && anim.animationEnabled)
   const pending = opts.pending || {}
+  const geo = opts.geometry || null
+  const center = geo ? { x: geo.cx, y: geo.cy } : CENTER
   const nodeByName = {}
   for (const node of ((anim && anim.nodes) || [])) nodeByName[node.name] = node
 
@@ -1425,7 +1576,7 @@ export function buildStageChildren(anim, board, options) {
   for (const e of edges) { consider(e.from); consider(e.to) }
   for (const f of flows) { consider(f.from); consider(f.to) }
   for (const t of transitions) consider(t.name)
-  const layout = buildStageLayout(roster, extra, { ctx })
+  const layout = buildStageLayout(roster, extra, { ctx, geometry: geo })
   const recent = recentMentionPairs(board && board.posts, RECENT_POST_WINDOW)
   const children = []
   let broadcastCount = 0
@@ -1435,8 +1586,8 @@ export function buildStageChildren(anim, board, options) {
     const toKind = classifyTarget(edge.to, ctx)
     if (fromKind === 'token' || toKind === 'token' || fromKind === 'reserved' || toKind === 'reserved') return
     if (toKind === 'broadcast') { broadcastCount += Number(edge.count) || 0; return }
-    const start = pointFor(edge.from, layout)
-    const end = pointFor(edge.to, layout)
+    const start = pointFor(edge.from, layout, center)
+    const end = pointFor(edge.to, layout, center)
     const flowing = animationEnabled && Boolean(edge.flowing)
     const isRecent = recent.has(`${edge.from}->${edge.to}`)
     const opacity = flowing ? 1 : (isRecent ? 0.85 : 0.22)
@@ -1449,8 +1600,8 @@ export function buildStageChildren(anim, board, options) {
   })
 
   if (broadcastCount > 0) {
-    children.push(jsx('circle', { cx: CENTER.x, cy: CENTER.y - 4, r: 92, className: 'hs-swarm-broadcast-halo' }, 'broadcast-halo'))
-    children.push(jsx('text', { x: CENTER.x, y: 12, 'text-anchor': 'middle', className: 'hs-swarm-broadcast-label', children: `@all ×${broadcastCount}` }, 'broadcast-label'))
+    children.push(jsx('ellipse', { cx: center.x, cy: center.y - 4, rx: geo ? geo.haloRx : 92, ry: geo ? geo.haloRy : 92, className: 'hs-swarm-broadcast-halo' }, 'broadcast-halo'))
+    children.push(jsx('text', { x: center.x, y: 12, 'text-anchor': 'middle', className: 'hs-swarm-broadcast-label', children: `@all ×${broadcastCount}` }, 'broadcast-label'))
   }
 
   const pushFlow = (flow, start, end, index, suffix, dashed) => {
@@ -1470,16 +1621,16 @@ export function buildStageChildren(anim, board, options) {
     const fromKind = classifyTarget(flow.from, ctx)
     const toKind = classifyTarget(flow.to, ctx)
     if (fromKind === 'token' || toKind === 'token' || fromKind === 'reserved' || toKind === 'reserved') return
-    const start = pointFor(flow.from, layout)
+    const start = pointFor(flow.from, layout, center)
     if (toKind === 'broadcast' || toKind === 'group') {
       const targets = toKind === 'group' ? groupMembers(flow.to, roster) : roster.map((m) => String(m && m.name)).filter(Boolean)
       targets.forEach((t, ti) => {
-        const end = pointFor(t, layout)
+        const end = pointFor(t, layout, center)
         pushFlow(flow, start, end, index, `${t}-${ti}`, true)
       })
       return
     }
-    const end = pointFor(flow.to, layout)
+    const end = pointFor(flow.to, layout, center)
     pushFlow(flow, start, end, index, 'main', toKind === 'unborn')
   })
 
@@ -1489,19 +1640,19 @@ export function buildStageChildren(anim, board, options) {
   const storyFlows = recentStoryFlows(board && board.posts, ctx, RECENT_POST_WINDOW).slice(0, 10)
   storyFlows.forEach((flow, index) => {
     if (transientKeys.has(`${flow.seq}|${flow.from}|${flow.to}`)) return
-    const start = pointFor(flow.from, layout)
-    const end = pointFor(flow.to, layout)
+    const start = pointFor(flow.from, layout, center)
+    const end = pointFor(flow.to, layout, center)
     pushFlow(flow, start, end, index, 'story', classifyTarget(flow.to, ctx) === 'unborn')
   })
 
   transitions.forEach((item, index) => {
-    const p = pointFor(item.name, layout)
+    const p = pointFor(item.name, layout, center)
     children.push(jsx('circle', { cx: p.x, cy: p.y, r: 13, className: `hs-swarm-transition hs-transition-${item.kind}` }, `transition-${item.id}-${index}`))
   })
 
   const coreState = anim && anim.memberStates ? anim.memberStates.coordinator : undefined
   const coreClass = `hs-swarm-core${animationEnabled && coreState === 'active' ? ' hs-swarm-core-live' : ''}`
-  children.push(jsxs('g', { className: coreClass, style: { transform: `translate(${CENTER.x}px, ${CENTER.y}px)` }, children: [
+  children.push(jsxs('g', { className: coreClass, style: { transform: `translate(${center.x}px, ${center.y}px)` }, children: [
     jsx('title', { children: 'coordinator (this session)' }, 'core-title'),
     jsx('circle', { cx: 0, cy: 0, r: 11, className: 'hs-swarm-core-dot' }, 'core-dot'),
     jsx('text', { x: 0, y: 22, 'text-anchor': 'middle', className: 'hs-swarm-label', children: 'coordinator' }, 'core-label')
@@ -1511,7 +1662,9 @@ export function buildStageChildren(anim, board, options) {
   for (const cue of eventCues) if (cue.cue === 'ring' && cue.ringKind === 'spawned') spawnNames.add(cue.name)
   for (const tr of transitions) if (tr.kind === 'spawned') spawnNames.add(tr.name)
 
-  const ring = layoutSwarmNodes(roster)
+  const ring = layoutSwarmNodes(roster, geo
+    ? { width: geo.width, height: geo.height, cx: geo.cx, cy: geo.height / 2, rx: geo.rx, ry: geo.ry }
+    : {})
   ring.forEach((item) => {
     const node = nodeByName[item.name] || { state: '', motion: 'static', spin: false }
     const stateClass = node.knownState === false ? 'hs-swarm-state-unknown' : `hs-swarm-state-${node.state}`
@@ -1556,7 +1709,7 @@ export function buildStageChildren(anim, board, options) {
 
   for (const cue of eventCues) {
     if (cue.cue !== 'land') continue
-    const p = pointFor(cue.name, layout)
+    const p = pointFor(cue.name, layout, center)
     children.push(jsxs('g', { className: `hs-swarm-land-badge${cue.ok ? '' : ' hs-swarm-land-badge-fail'}`, style: { transform: `translate(${p.x + 12}px, ${p.y - 14}px)` }, children: [
       jsx('rect', { x: -10, y: -7, width: 26, height: 12, rx: 3 }, 'badge-rect'),
       jsx('text', { x: 3, y: 2, 'text-anchor': 'middle', className: 'hs-swarm-land-text', children: cue.ok ? 'land' : 'land!' }, 'badge-text')
@@ -1677,6 +1830,8 @@ const SWARM_TABS_CSS = `
 .hs-swarm-dot.hs-swarm-state-killed { background: #ef4444; }
 .hs-swarm-member-briefwrap { color: var(--ui-text-secondary); margin-top: 2px; font-size: 11px; }
 .hs-swarm-member-brief { white-space: pre-wrap; word-break: break-word; }
+.hs-swarm-graph-stage { flex: none; border: 1px solid var(--ui-stroke-secondary); border-radius: 0.5rem; background: var(--ui-bg-secondary); overflow: hidden; }
+.hs-swarm-graph-svg { display: block; width: 100%; height: auto; }
 .hs-swarm-graph-edge { fill: none; stroke: var(--ui-stroke-secondary); }
 .hs-swarm-graph-edge-live { stroke: var(--ui-accent); }
 .hs-swarm-graph-edge-dashed { stroke-dasharray: 4 3; }
@@ -1724,11 +1879,27 @@ const SWARM_TABS_CSS = `
 `
 
 // ---- components ------------------------------------------------------------
-function SwarmStage(props) {
-  const children = buildStageChildren(props.anim, props.data, { pending: props.pending })
+export function SwarmStage(props) {
+  // PANE-14: the stage coordinate space follows the measured container width
+  // (ResizeObserver, rAF-throttled). First paint falls back to the legacy
+  // 240x200 space; the effect measures synchronously on attach and re-lays
+  // out on every real resize. Disposed on pane unmount — no observer leaks.
+  const [size, setSize] = useState({ width: 0, height: 0 })
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const el = document.querySelector('.hs-swarm-stage')
+    if (!el) return undefined
+    const controller = createResizeController({
+      onResize: (next) => setSize((prev) => (prev.width === next.width && prev.height === next.height ? prev : next))
+    })
+    controller.attach(el)
+    return () => controller.dispose()
+  }, [])
+  const geo = stageGeometry(size.width)
+  const children = buildStageChildren(props.anim, props.data, { pending: props.pending, geometry: geo })
   return jsxs('div', { className: 'hs-swarm-stage', children: [
     jsx('style', { children: SWARM_ANIMATION_CSS }, 'hs-swarm-anim-css'),
-    jsxs('svg', { viewBox: `0 0 ${STAGE_W} ${STAGE_H}`, className: 'hs-swarm-svg', role: 'img', 'aria-label': 'Swarm interaction stage', children }, 'hs-swarm-svg')
+    jsxs('svg', { viewBox: geo.viewBox, className: 'hs-swarm-svg', style: { height: `${geo.height}px` }, role: 'img', 'aria-label': 'Swarm interaction stage', children }, 'hs-swarm-svg')
   ] }, 'hs-swarm-stage-wrap')
 }
 
@@ -1871,8 +2042,10 @@ function MembersTab(props) {
   ] }, 'members-tab')
 }
 
-function GraphSVG(props) {
+export function GraphSVG(props) {
   const model = props.model
+  const geo = props.geometry || null
+  const center = geo ? { x: geo.cx, y: geo.cy } : CENTER
   const children = []
   children.push(jsx('defs', { children: jsx('marker', { id: 'hs-swarm-arrow', viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 5, markerHeight: 5, orient: 'auto-start-reverse', children: jsx('path', { d: 'M 0 0 L 10 5 L 0 10 z', className: 'hs-swarm-arrow-head' }, 'arrow-path') }, 'arrow') }, 'defs'))
   for (const edge of model.edges) {
@@ -1885,8 +2058,8 @@ function GraphSVG(props) {
     }
   }
   if (model.broadcast) {
-    children.push(jsx('circle', { cx: CENTER.x, cy: CENTER.y - 4, r: 92, className: 'hs-swarm-broadcast-halo' }, 'gbroadcast-halo'))
-    children.push(jsx('text', { x: CENTER.x, y: 12, 'text-anchor': 'middle', className: 'hs-swarm-broadcast-label', children: `@all ×${model.broadcast.count}` }, 'gbroadcast-label'))
+    children.push(jsx('ellipse', { cx: center.x, cy: center.y - 4, rx: geo ? geo.haloRx : 92, ry: geo ? geo.haloRy : 92, className: 'hs-swarm-broadcast-halo' }, 'gbroadcast-halo'))
+    children.push(jsx('text', { x: center.x, y: 12, 'text-anchor': 'middle', className: 'hs-swarm-broadcast-label', children: `@all ×${model.broadcast.count}` }, 'gbroadcast-label'))
   }
   if (props.animationEnabled && !props.reducedMotion) {
     for (const pkt of model.packets) {
@@ -1908,7 +2081,9 @@ function GraphSVG(props) {
       jsx('title', { children: title }, 't')
     ] }, `gnode-${node.name}`))
   }
-  return jsxs('svg', { viewBox: `0 0 ${STAGE_W} ${STAGE_H}`, className: 'hs-swarm-graph-svg', role: 'img', 'aria-label': 'Swarm mention graph', children }, 'hs-swarm-graph-svg')
+  const svgProps = { viewBox: geo ? geo.viewBox : `0 0 ${STAGE_W} ${STAGE_H}`, className: 'hs-swarm-graph-svg', role: 'img', 'aria-label': 'Swarm mention graph', children }
+  if (geo) svgProps.style = { height: `${geo.height}px` }
+  return jsxs('svg', svgProps, 'hs-swarm-graph-svg')
 }
 
 function transportButton(key, glyph, ascii, title, onClick, disabled) {
@@ -1921,10 +2096,25 @@ function transportButton(key, glyph, ascii, title, onClick, disabled) {
   }, key)
 }
 
-function GraphTab(props) {
+export function GraphTab(props) {
   const [previewExpanded, setPreviewExpanded] = useState({})
+  // PANE-14: measure the graph container and re-lay out on resize. The effect
+  // tears the controller down on unmount (tab change) — same lifecycle as the
+  // pane-level graph clock. Width-only geometry avoids a height feedback loop.
+  const [graphSize, setGraphSize] = useState({ width: 0, height: 0 })
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const el = document.querySelector('.hs-swarm-graph-stage')
+    if (!el) return undefined
+    const controller = createResizeController({
+      onResize: (next) => setGraphSize((prev) => (prev.width === next.width && prev.height === next.height ? prev : next))
+    })
+    controller.attach(el)
+    return () => controller.dispose()
+  }, [])
+  const graphGeo = stageGeometry(graphSize.width, undefined, { maxHeight: GRAPH_MAX_H })
   const extra = { mention_targets: props.mentionTargets, reserved_names: props.reservedNames }
-  const view = deriveGraphView(props.posts, props.roster, props.mentions, props.replay, extra)
+  const view = deriveGraphView(props.posts, props.roster, props.mentions, props.replay, extra, { geometry: graphGeo })
   const ctx = buildTargetContext({ roster: props.roster, posts: props.posts, mentions: props.mentions, ...extra })
   const model = buildGraphRenderModel(view, {
     ctx,
@@ -1972,7 +2162,7 @@ function GraphTab(props) {
       jsx('button', { className: `hs-swarm-btn${props.hideInactive ? ' hs-swarm-btn-on' : ''}`, onClick: props.onToggleHideInactive, children: 'Hide inactive' }, 'toggle-hide-inactive'),
       jsx('button', { className: `hs-swarm-btn${props.expandAll ? ' hs-swarm-btn-on' : ''}`, onClick: props.onToggleExpandAll, children: 'Expand @all' }, 'toggle-expand-all')
     ] }, 'graph-toggles'),
-    jsx(GraphSVG, { model, playing: view.mode === 'replay' && Boolean(props.replay.playing), reducedMotion: props.reducedMotion, animationEnabled: props.animationEnabled }, 'graph-svg'),
+    jsx('div', { className: 'hs-swarm-graph-stage', children: jsx(GraphSVG, { model, playing: view.mode === 'replay' && Boolean(props.replay.playing), reducedMotion: props.reducedMotion, animationEnabled: props.animationEnabled, geometry: graphGeo }, 'graph-svg') }, 'graph-stage'),
     view.currentPost ? jsxs('div', { className: 'hs-swarm-replay-post', children: [
       jsx('div', { className: 'hs-swarm-post-meta', children: `@${view.currentPost.author} · #${currentSeq}` }, 'replay-meta'),
       jsx(PostBody, { text: view.currentPost.text, expanded: Boolean(previewExpanded[currentSeq]), onToggle: () => setPreviewExpanded((prev) => ({ ...prev, [currentSeq]: !prev[currentSeq] })) }, 'replay-body')

@@ -11,7 +11,14 @@ could orphan workers on a same-process hot-reload. **0.3.0** upgrades the
 optional Desktop pane to Antigravity-style **Board / Members / Graph** tabs
 (search / member-filter / follow / unread-divider, coordinator-first member
 grouping, and a weighted mention graph with step/play/Live replay) while keeping
-the animated swarm stage and all core swarm behaviour unchanged.
+the animated swarm stage and all core swarm behaviour unchanged. **0.4.0** turns
+that pane into a live agent-interaction story: event-sourced cues
+(wake/steer/stop/dispatch/land) from a new read-only `events` feed, visible
+flows for every post — including coordinator→unborn dispatch staging —
+TTL-decaying live highlights, a decluttered curved-edge graph, member briefs,
+real Follow auto-scroll, a replay transport (scrubber / speed / pacing) and
+incremental polling, backed by additive read-only `/board` fields. Core swarm
+behaviour is unchanged.
 
 > **Scope note (honest):** this is a small, transparent coordinator plugin, not
 > a replacement for the richer `swarm-board` plugin (bwotec/hermes-swarm) in the
@@ -62,8 +69,11 @@ hermes plugins remove hermes-swarm
 
 The Desktop half (`desktop/plugin.js`) is opt-in (`defaultEnabled: false`) and
 separately toggled in **Capabilities → Plugins**; the terminal-only plugin works
-without it. Since 0.3.0 it shows the animated swarm stage plus three switchable
-tabs — **Board**, **Members**, **Graph** — described below.
+without it. It shows the animated swarm stage plus three switchable tabs —
+**Board**, **Members**, **Graph** — with the 0.4.0 live-interaction upgrade
+described below. The desktop plugin **loads uncompiled**: installing or
+upgrading the pane is a direct file copy of `desktop/plugin.js` into the
+desktop plugin directory — there is no build step.
 
 ## Use
 
@@ -120,36 +130,87 @@ intact (the binding is durable; retry with `action=sync`). Decision rule: use a
 swarm for live multi-worker coordination; bind it to a card with `--card` when
 the result must persist and be independently judged.
 
-### Desktop pane: Board / Members / Graph (0.3.0)
+### Desktop pane: live interaction + Board / Members / Graph (0.4.0)
 
-The opt-in Desktop pane keeps the existing animated swarm stage (ACTIVE pulse +
-orbit, WAITING breathe, message-flow dots, transition rings) and adds three
-switchable tabs. Every tab is derived **only** from the read-only
-`GET /api/plugins/hermes-swarm/board` response (posts / roster / mentions) — no
-backend change, no new writes, no Hermes core import.
+The opt-in Desktop pane keeps the animated swarm stage (ACTIVE pulse + orbit,
+WAITING breathe, message-flow dots, transition rings) and three switchable
+tabs. 0.4.0 upgrades it to an Antigravity-style **live agent-interaction
+story**: every post and backend event produces a visible cue, the aggregate
+graph stays readable while animating, and replay becomes a real transport.
+Everything is derived **only** from the read-only
+`GET /api/plugins/hermes-swarm/board` response — the backend stays strictly
+read-only (`mode=ro`); 0.4.0 adds response fields only (existing keys/shapes
+unchanged), and the pane degrades gracefully against an older backend.
 
-- **Board** — posts with author, recipients (mentions), `#seq` and time; a text
-  **Search** (matches text / author / mentions), a **member Filter** (posts
-  authored-by OR mentioning that member), a **Follow** toggle that auto-selects
-  the newest post, and a **"New" unread divider** placed before the first post
-  newer than the last-viewed seq. Clicking a post marks it read.
-- **Members** — coordinator first, then workers grouped **Active / Standing by /
-  Retired** (from member state). Each row shows name, role, state, model
-  (`model_pin` or `inherited`), latest post `#seq` and a last-posted snippet, with
-  a **Search members** box (name or role). The coordinator is the parent
-  conversation, not a member row, so its row is synthesized from board posts.
-- **Graph** — an SVG mention graph: member nodes with directed edges weighted by
-  post count. **Replay** steps forward/back through the loaded posts in ascending
-  `#seq`, accumulating edges incrementally; **play/pause** auto-advances; **Live**
-  returns to the full current graph. Auto-play is a new timer gated by
-  `prefers-reduced-motion` (manual stepping still works) and torn down when
-  paused / at the end / off the tab / unmounted. The existing animation ticker
-  lifecycle is unchanged.
+**Live interaction (event-sourced):**
+
+- Semantic event cues from the new `events` response field: wake / steer /
+  stop / dispatch / land / state transitions map to rings, packets and badges,
+  deduped by event id and rendered in event order — transitions faster than the
+  poll interval are still shown. Events carry monotonic ids, so the pane
+  cursors them incrementally.
+- Every post produces a visible flow, including coordinator→unborn dispatches
+  and user posts: unborn members get reserved staging slots on a dashed outer
+  arc (`not spawned yet`) and transition to their ring position when spawned;
+  the coordinator stays center; non-roster authors (`user`) get a fixed ingress
+  slot; genuine self-mentions draw a small loop instead of being skipped.
+- Live flows are TTL-gated: recently touched edges highlight and carry packet
+  dots for `FLOW_TTL_MS`, then decay — no permanent "live" accent on a quiet
+  board. All motion respects `prefers-reduced-motion`; idle/stopped swarms
+  render zero animations.
+
+**Board** — single-line post anatomy (bold `@author`, recipient chips with `+N`
+overflow, right-aligned `#seq · time`), ~6-line body clamp with click-to-expand
+(expanded state survives polls), `@mention` / `#N` chips in bodies, tab count
+badges, and a **Follow** toggle that really auto-scrolls to the newest post —
+only when you are near the bottom, so scrolling up is never yanked back.
+Search, member filter and the "New" unread divider work as before, over full
+post text (not the clamped preview).
+
+**Members** — coordinator first, then workers grouped **Active / Standing by /
+Retired** (empty groups hidden). Rows now show each member's **brief**
+(clamped, expandable) plus `owns` / `avoid` / `done_when` metadata, alongside
+name, role, state, model (`model_pin` or `inherited`) and the latest
+plain-text post snippet, with a **Search members** box. The coordinator is the
+parent conversation, not a member row, so its row is synthesized from board
+posts.
+
+**Graph (decluttered)** — roster members (state-colored rings), coordinator
+(center), dashed-hollow unborn nodes and a distinct `user` ingress glyph;
+`@all` renders as a dashed broadcast halo, not a node. Prose false-positive
+targets are dropped authoritatively by the backend's mention classification
+(`mention_targets` + `reserved_names`), with a roster/dispatch heuristic
+fallback on older backends. Curved directed edges with arrowheads, width ∝
+mention count, count labels with halos and collision avoidance, node-label
+halos, a legend, **Hide inactive** / **Expand @all** toggles, and a status edge
+count that matches the rendered edges. In Live mode, new posts highlight the
+touched edges and run packet dots along them (same TTL grammar as the stage).
+
+**Replay transport** — timeline scrubber (drag = seek to any `#seq`), speed
+selector (0.5× / 1× / 2× / 4×), pacing toggle (fixed-step vs real-time from
+`created_at` deltas, gap capped at 5 s) and an `N posts over Xm Ys` metadata
+line, plus the existing step / play / Live semantics. Auto-play remains gated
+by `prefers-reduced-motion` and torn down when paused / at the end / off the
+tab / unmounted.
+
+**Incremental polling** — after the first full fetch the pane polls
+`/board?since=<lastSeq>&limit=200`, merges new posts client-side (dedupe,
+200-post window trim), cursors events by id, and staggers simultaneous flows.
+The stage and graph re-layout to the measured pane size and follow
+browser/pane resize live, without a reload.
+
+**Additive read-only backend (0.4.0)** — `/board` gains: `events`
+(newest-first, bounded, `events_limit` capped at 500, monotonic ids for
+cursoring); roster `brief` / `owns` / `avoid` / `done_when` fields;
+`mention_targets` classification (`member | unborn | broadcast | token`) +
+`reserved_names`; and `pending` delivery targets (`{target, kind, queued_at}`)
+alongside the unchanged pending count. All additive; `mode=ro`, no writes, no
+Hermes core imports.
 
 The pane loads the latest **200-post window** (the API caps `limit` at 200);
 Board / Members / Graph and replay all operate over that window. See the
 disclosures below for the omitted member-conversation interaction and the
-pixel-render caveat.
+render-verification caveat.
 
 ## How it works
 
@@ -288,38 +349,52 @@ pixel-render caveat.
   reply injects a coordinator turn containing the words "You are now the
   COORDINATOR" plus protocol rules. That is the intended, user-initiated
   coordinator turn; it is a prompt-level instruction, not a hidden side effect.
-- **Desktop pane (Phase 4; 0.3.0 three tabs).** Shipped opt-in as
+- **Desktop pane (Phase 4; 0.4.0 live interaction).** Shipped opt-in as
   `desktop/plugin.js` + `dashboard/plugin_api.py`
-  (`GET /api/plugins/hermes-swarm/board`, read-only). 0.3.0 keeps the animated
-  swarm stage and adds Board / Members / Graph tabs, all derived from the same
-  read-only board response (no backend change). Verified: Node ESM contract load
-  test with stubbed SDK packages (`tests-js/desktop_plugin.test.mjs` — imports the
+  (`GET /api/plugins/hermes-swarm/board`, read-only). 0.4.0 keeps the animated
+  swarm stage and Board / Members / Graph tabs and adds the live-interaction
+  upgrade (event cues, unborn dispatch staging, TTL-decay live flows,
+  decluttered graph, member briefs, real Follow scroll, replay transport,
+  incremental polling), backed by additive read-only response fields
+  (`events`, roster brief/owns/avoid/done_when, `mention_targets` /
+  `reserved_names`, `pending`). Verified: Node ESM contract load test with
+  stubbed SDK packages (`tests-js/desktop_plugin.test.mjs` — imports the
   committed bytes, calls `register(ctx)`, asserts the `panes` contribution,
-  placement and rendered element); the unchanged animation state suite
-  (`tests-js/animations.test.mjs`, 11 tests); NEW pure-logic tab tests
-  (`tests-js/pane_tabs.test.mjs` — tab switching, board search / member-filter /
-  follow / unread-divider, members grouping + search, graph replay step / play /
-  Live + edge accumulation); `hermes plugins validate` desktop-surface check; and
-  the Python route invoked directly against a real `swarm.db` (swarms, posts,
-  roster, mentions). **Not verified:** rendering inside the Electron Desktop app
-  — no Desktop runtime exists in the build environment, so SVG/CSS pixel render,
-  tab visuals and graph geometry are NOT runtime-verified; only the pure state
-  logic, timer lifecycle and ESM contract are proven. **Drop decision:** the pane
-  is optional and droppable — deleting `desktop/` and `dashboard/` leaves the
-  agent-side plugin fully functional and the catalog capabilities unchanged
-  (neither is in `provides_*`).
+  placement and rendered element); the animation state suite
+  (`tests-js/animations.test.mjs`, 11 tests); pane-tabs logic
+  (`tests-js/pane_tabs.test.mjs`, 15 tests — tabs, board search / member-filter /
+  follow / unread-divider, members grouping, graph replay + live-flow TTL
+  expiry); the 0.4.0 pane/backend logic suite (`tests-js/pane_v040.test.mjs`,
+  29 tests — event→cue mapping, staging, graph grammar, briefs, replay
+  cursor/step, polling merge); replay-transport logic
+  (`tests-js/pane_replay.test.mjs`, 22 tests — speed / pacing / replayMeta);
+  responsive sizing (`tests-js/pane_resize.test.mjs`, 24 tests);
+  `hermes plugins validate` desktop-surface check;
+  and the Python route invoked directly against a real `swarm.db` (225 tests,
+  incl. 34 dashboard-backend tests). Rendering was independently re-measured in
+  a Playwright harness at 320×900 against real read-only fixtures, with a
+  vision pass vs the Antigravity references
+  (`docs/eval-2026-12-29/VERIFY.md`, final PASS). **Not verified:** rendering
+  inside the Electron Desktop app itself — no Desktop runtime exists in the
+  build environment, so the harness proves the rendered DOM/CSS/geometry, not
+  the Electron host. **Drop decision:** the pane is optional and droppable —
+  deleting `desktop/` and `dashboard/` leaves the agent-side plugin fully
+  functional and the catalog capabilities unchanged (neither is in
+  `provides_*`).
 - **Omitted SDK interaction: "click a member to open its conversation" (seam
   gap).** Antigravity opens a member's conversation on click. This pane OMITS
   that interaction: the public board API exposes no per-member session /
   conversation id (roster carries name/role/state/grp/model_pin/worktree/branch
-  only), and the public Desktop SDK exposes no conversation-open action for a
+  plus, since 0.4.0, brief/owns/avoid/done_when — still no session id), and the
+  public Desktop SDK exposes no conversation-open action for a
   named swarm member. Fabricating it would require private surfaces, so member
   rows are read-only. Disclosed rather than faked.
 - **Replay / board window is the latest 200 posts.** The pane fetches
-  `/board?limit=200` (the API caps `limit` at 200); Board, Members and Graph
-  replay all operate over that loaded window, not the full board history. Replay
-  steps ascending `#seq` within the window; older posts beyond the window are not
-  replayable here.
+  `/board?limit=200` (the API caps `limit` at 200), then polls incrementally
+  with `since` and trims the oldest posts to keep the window at 200; Board,
+  Members and Graph replay all operate over that loaded window, not the full
+  board history. Replay steps ascending `#seq` within the window; older posts
+  beyond the window are not replayable here.
 - **Name collisions.** Repo name collides with `bwotec/hermes-swarm` (catalog
   key `swarm-board`); a future core `/swarm` command (#156407) would collide
   with this plugin's command and in v1.1.1 makes activation raise
@@ -348,7 +423,7 @@ pixel-render caveat.
 | Worker worktree `share`/`branch`; `/swarm land` aborts on conflict | Same, via `git worktree` + `merge --abort` | Needs persistent local checkout (C1) |
 | Product-internal spawn/steer/stop | Hand-off to native `delegate_task` until #177386 lands | Public-SDK seam gap, disclosed |
 | (no kanban equivalent) | Optional `--card` binding + `swarm_admin sync` bounded comments via public `kanban_comment` | Added 0.2.0; best-effort, coordinator-only |
-| Desktop/TUI rendering of the swarm | Opt-in Desktop pane: animated stage + Board / Members / Graph tabs (0.3.0); TUI/CLI show the board through `/swarm board` | Desktop pane not runtime-verified here |
+| Desktop/TUI rendering of the swarm | Opt-in Desktop pane: animated stage + Board / Members / Graph tabs with 0.4.0 live event cues, flow packets, decluttered graph and replay transport; TUI/CLI show the board through `/swarm board` | Pane logic + harness render verified; Electron host not exercised here |
 | Click a member to open its conversation | Omitted — no per-member session id in the public board API and no conversation-open SDK action | Seam gap, disclosed (member rows read-only) |
 
 ## Settings (`config_schema`)
@@ -375,13 +450,21 @@ scripts/bootstrap.sh
 builds a clean Hermes v1.1.1 runtime from the pinned commit
 `4f19896848cf7d09d934ec99c12f1c2e6c7de6ec` with `uv sync --frozen` (C8), then
 runs `hermes plugins manifest --check`, `hermes plugins validate . --require-sdk
---install-deps` and the stdlib `unittest` suite (161 baseline + recovery-race and
-kanban-bridge regressions in `tests/test_recovery_race.py` and
-`tests/test_kanban_bridge.py`), plus three Node suites run against stubbed SDK
-packages: the desktop-contract load test (`tests-js/desktop_plugin.test.mjs`),
-the animation state logic (`tests-js/animations.test.mjs`, 11 tests) and the
-pane-tabs logic (`tests-js/pane_tabs.test.mjs`, 14 tests — Board / Members /
-Graph). CI runs the same script, so all three Node suites are in the gate.
+--install-deps` and the stdlib `unittest` suite (**225 tests**: 191 baseline —
+including the recovery-race and kanban-bridge regressions in
+`tests/test_recovery_race.py` and `tests/test_kanban_bridge.py` — plus 34
+dashboard-backend tests in `tests/test_dashboard_backend.py`), plus three Node
+suites run against stubbed SDK packages: the desktop-contract load test
+(`tests-js/desktop_plugin.test.mjs`, 1 test), the animation state logic
+(`tests-js/animations.test.mjs`, 11 tests) and the pane-tabs logic
+(`tests-js/pane_tabs.test.mjs`, 15 tests — Board / Members / Graph + live-flow
+TTL). CI runs the same script, so those three Node suites are in the gate. The
+0.4.0 pane/backend logic suite (`tests-js/pane_v040.test.mjs`, 29 tests), the
+replay-transport suite (`tests-js/pane_replay.test.mjs`, 22 tests — speed /
+pacing / replayMeta) and the responsive-sizing suite
+(`tests-js/pane_resize.test.mjs`, 24 tests) run directly via
+`node tests-js/<name>.test.mjs` — **102 JS tests** green in total
+(1 + 11 + 15 + 29 + 22 + 24) alongside the 225 Python tests.
 
 Manual run against an existing runtime:
 
@@ -393,6 +476,7 @@ PYTHONPATH=. "$PY" -m unittest discover -s tests -p 'test_*.py'
 
 ## Docs
 
+- [docs/eval-2026-12-29/](docs/eval-2026-12-29/) — 0.4.0 pane/backend upgrade audit: `REPORT.md` (defects D1–D19), `SPEC.md` (PANE-1..13 + BACKEND-1..4), `VERIFY.md` (independent re-verification, final PASS).
 - [docs/demo-transcript.md](docs/demo-transcript.md) — real fresh-profile v1.1.1 e2e run (2 workers + verifier, board dump, C5 proof).
 - [docs/c4-identity-evidence.md](docs/c4-identity-evidence.md) — identity keying + child session stability evidence.
 - [docs/surface-variance.md](docs/surface-variance.md) — C3 background vs inline observations.

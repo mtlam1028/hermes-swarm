@@ -1,0 +1,146 @@
+# Changelog
+
+Notable changes to hermes-swarm. Versions match `plugin.yaml`. The 0.4.0
+entry summarizes the pane/backend upgrade audited in
+[docs/eval-2026-12-29/](docs/eval-2026-12-29/) — `REPORT.md` (defects D1–D19),
+`SPEC.md` (PANE-1..13 + BACKEND-1..4) and `VERIFY.md` (independent
+verification, final **PASS**).
+
+## 0.4.0 — 2026-12-29
+
+Live agent-interaction animation upgrade for the optional Desktop pane, plus
+an additive read-only backend. Core swarm behaviour, commands, settings and
+the board schema are unchanged. Verified: **102 JS tests + 225 Python tests
+green**; independent Playwright-harness re-measurement at 320×900 against real
+read-only fixtures with a vision pass vs the official Antigravity references
+(`docs/eval-2026-12-29/VERIFY.md`).
+
+### Pane — live interaction (P0)
+
+- **PANE-1** Stage never collapses: `flex: none` on stage/header/status/tab
+  rows so only the feed scrolls (stage ≥200px on every tab at 320×900;
+  measured 247px). Fixes D1.
+- **PANE-2** Flow packets ride their edges: dot `cx/cy = 0` with offset-path
+  carrying absolute viewBox coordinates; every sampled dot within 3px of its
+  edge for the whole flight (measured 0px). Fixes D2.
+- **PANE-3** Every post produces a visible flow, including coordinator→unborn
+  dispatches and user posts: deterministic staging slots on a dashed outer arc
+  for unborn targets (`not spawned yet`, transition to ring position on
+  spawn), fixed `user` ingress slot, self-mentions drawn as loops instead of
+  skipped. Fixes D3.
+- **PANE-4** Live graph animates the story: new posts highlight touched edges
+  and run packet dots; highlights are **time-TTL gated** (`FLOW_TTL_MS`) and
+  decay to zero on a quiet board; reduced-motion and idle swarms render zero
+  animations. Fixes D5, D15.
+- **PANE-5** Semantic event cues from `/board` `events`: wake / steer / stop /
+  dispatch / land / state transitions mapped to rings, packets and badges,
+  deduped by event id, in event order (fast same-second transitions captured);
+  graceful roster-diff fallback when `events` is absent. Fixes D8 (pane side).
+
+### Pane — cleanliness / declutter (P1)
+
+- **PANE-6** Board post anatomy: single-line meta (bold `@author`, recipient
+  chips with `+N` overflow, right-aligned `#seq · time`), ~6-line body clamp
+  with click-to-expand surviving polls, mention/`#N` chips, tab count badges;
+  search/filter operate on full text (feed height ≤~3× pane; measured 2.75×).
+  Fixes D7, D19.
+- **PANE-7** Follow = real auto-scroll to the newest post, with a near-bottom
+  guard so a user who scrolled up is never yanked back; Follow:off keeps
+  manual position + the "New" divider. Fixes D4.
+- **PANE-8** Graph declutter + grammar: no `all`/prose phantom nodes (`@all`
+  is a dashed broadcast halo), coordinator labelled `coordinator` everywhere,
+  dashed-hollow unborn nodes, distinct `user` ingress glyph, curved directed
+  edges with arrowheads, halo'd count labels with collision avoidance
+  (measured 0 overlaps), legend, Hide inactive / Expand @all toggles, status
+  edge count == rendered count. Fixes D6, D9, D10, D11.
+- **PANE-9** Members tab shows each member's brief (clamped, expandable) plus
+  `owns`/`avoid`/`done_when` metadata; plain-text snippets; empty groups
+  hidden; graceful when brief fields are absent. Fixes D12.
+- **PANE-10** Activity feed: real per-kind styling and timestamps,
+  event-driven semantic text (wake/steer/land/spawned/state) instead of
+  generic mention spam, ≤8 visible items with the rest collapsed. Fixes D16.
+
+### Pane — replay & polish (P2)
+
+- **PANE-11** Replay transport: timeline scrubber (drag = seek), speed
+  selector (0.5×/1×/2×/4×), pacing toggle (fixed-step vs real-time from
+  `created_at` deltas, gap capped at 5s), `N posts over Xm Ys` metadata line;
+  step/play/Live semantics and reduced-motion gating kept. Fixes D13.
+- **PANE-12** Incremental polling: `/board?since=<lastSeq>` after the first
+  full fetch; client-side merge with dedupe and 200-post window trim; events
+  cursored by monotonic id; simultaneous flows staggered. Fixes D14.
+- **PANE-13** First-paint "Loading swarm…" skeleton (empty-profile guidance
+  kept for genuinely empty profiles); transport glyph ASCII fallback.
+  Fixes D17, D18.
+- **PANE-14** Responsive stage + graph: ResizeObserver-driven viewBox AND
+  layout re-computation (rAF-throttled, re-layout not zoom), floors 200×200,
+  caps `STAGE_MAX_H=320` / `GRAPH_MAX_H=360`; pixel-verified at
+  320/480/700/1000px including live resize without reload (24-test
+  `pane_resize` suite).
+
+### Backend — additive, strictly read-only (`mode=ro`)
+
+- **BACKEND-1** `/board` exposes `events` (`id, member, kind, detail,
+  created_at`), newest-first and bounded (`events_limit`, clamped 1..500);
+  monotonic ids let the pane cursor events independently of `since`; `[]` on
+  empty/missing DB.
+- **BACKEND-2** Authoritative mention classification: `mention_targets`
+  (`member | unborn | broadcast | token`) computed against roster + routing
+  rules, plus `reserved_names` — drops prose false-positives without
+  heuristics.
+- **BACKEND-3** Roster rows carry `brief`, `owns`, `avoid`, `done_when`
+  (null-safe `''`); existing roster fields unchanged.
+- **BACKEND-4** `pending` delivery targets as `[{target, kind, queued_at}]`
+  alongside the unchanged pending count.
+
+All backend changes are additive response fields only — existing `/board`
+keys/shapes byte-identical, no writes, no Hermes core imports; live DB
+verified untouched (sha256 unchanged across verification runs).
+
+### Fix round (V1/V2, found by independent verification, re-verified PASS)
+
+- **V1 (PANE-4.3)** Live-graph highlight now decays on a **time TTL**
+  (`recencyLive = (now − recencyAt) < FLOW_TTL_MS`) instead of post-count
+  recency, which never expired on a static board (26 live edges → 0 after
+  TTL). `RECENT_POST_WINDOW` still selects which edges are the recent story;
+  a 300ms graph clock drives decay and is torn down on tab change / stop /
+  unmount / reduced motion.
+- **V2 (PANE-5)** Dispatch-detail parsing now mirrors the backend's real
+  format (`mode=X names=a,b`): shared `dispatchTargetNames` splits on
+  `names=`, falls back to `event.member` for the single-member format, keeps
+  bare comma lists as legacy, and never emits `mode=` phantom targets.
+
+### Tests
+
+- JS (102 green): `desktop_plugin` 1, `animations` 11, `pane_tabs` 15 (+1
+  live-flow TTL expiry), `pane_v040` 29 (+2 real-format dispatch parsing),
+  `pane_replay` 22 (replay transport speed/pacing/replayMeta), `pane_resize`
+  24 (responsive sizing).
+- Python (225 green): 191 baseline + 34 new dashboard-backend tests
+  (`tests/test_dashboard_backend.py`) covering events ordering/limits/cursor,
+  mention classification on all 8 live fixtures, roster brief fields, pending
+  targets, read-only and additive-shape guarantees.
+- Known non-gating gap at release: PANE-11 speed/pacing/replayMeta verified
+  empirically in the harness but without dedicated unit tests — closed
+  post-release by the `pane_replay` suite (22 tests).
+
+### Install note
+
+The desktop plugin loads uncompiled — upgrading the pane is a **direct file
+copy** of `desktop/plugin.js` (no build step), gated on swarm retirement so a
+mid-swarm hot-reload cannot orphan members.
+
+## 0.3.0
+
+Optional Desktop pane upgraded to Antigravity-style **Board / Members /
+Graph** tabs: post search / member-filter / follow / unread-divider,
+coordinator-first member grouping with search, and a weighted mention graph
+with step/play/Live replay — keeping the animated swarm stage and all core
+swarm behaviour unchanged.
+
+## 0.2.0
+
+Optional kanban card bridge (`/swarm --card`, `swarm_admin sync`, best-effort
+bind/stop comments via the public `kanban_comment` tool) and a fix for the
+recovery↔handoff race that could orphan workers on a same-process hot-reload.
+Profile-pinned workers (B2) cut per advisor ruling (cross-profile seam gap).
