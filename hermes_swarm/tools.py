@@ -14,13 +14,13 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from hermes_sdk import ToolCall, ToolError, ToolParams
 from pydantic import Field
 
 from . import dispatch, identity, kanban, modelpin, prompt, routing, runtime as rt, states, worktree
-from .board import new_swarm_id
+from .board import SwarmExists, new_swarm_id
 
 
 class DispatchTask(ToolParams, extra="ignore"):
@@ -1018,6 +1018,137 @@ def swarm_relay(ctx: ToolCall) -> dict | ToolError:
 
 
 # ---------------------------------------------------------------------------
+# swarm start (shared by /swarm <task> and swarm_admin action=create)
+# ---------------------------------------------------------------------------
+
+def start_swarm(
+    ctx: Any,
+    handle: rt.Runtime,
+    task: str,
+    *,
+    context: str = "",
+    card_id: str = "",
+    board_slug: str = "",
+    conv_key: str | None = None,
+) -> dict:
+    """Create one ACTIVE swarm row bound to the caller's session/conversation.
+
+    The single internal start path for the ``/swarm <task>`` command and
+    ``swarm_admin action=create``: create the running swarm, remember the
+    coordinator session, post the task (and optional context) to the board,
+    record the start event, best-effort bind a kanban card, and queue the
+    coordinator turn. Raises ``SwarmExists`` when this conversation already has
+    a running swarm. Returns ``{swarm, key, injected, bind_warning}``.
+    """
+    board = handle.board
+    key = conv_key if conv_key is not None else _caller_key(ctx)
+    session_id = getattr(ctx, "session_id", "") or ""
+    sk = ""
+    if hasattr(ctx, "session_key"):
+        sk = ctx.session_key or ""
+    else:
+        try:
+            sk = ctx.session.key or ""
+        except Exception:
+            sk = ""
+    cwd = ctx.session.cwd or ""
+    swarm = board.create_swarm(**{
+        "conv_key": key, "session_id": session_id, "session_key": sk,
+        "task": task.strip(), "cwd": cwd, "card_id": card_id, "board_slug": board_slug,
+    })
+    handle.remember_coordinator(swarm["id"], ctx.session)
+    board.post(swarm["id"], "user", task.strip(), mentions=[])
+    context_text = (context or "").strip()
+    if context_text:
+        board.post(swarm["id"], "user", f"Context: {context_text}", mentions=[])
+    board.record_event(swarm["id"], "swarm:started", detail=key[:24])
+    bind_warning = ""
+    if card_id:
+        err = kanban.comment(ctx.services, card_id, kanban.bind_body(swarm), board_slug)
+        if err:
+            board.record_event(swarm["id"], "kanban:bind_failed", detail=err[:300])
+            bind_warning = (
+                f"kanban bind comment failed for card {card_id}: {err}. "
+                "The swarm is bound; use swarm_admin action=sync to retry."
+            )
+        else:
+            board.record_event(swarm["id"], "kanban:bind", detail=card_id)
+    header = [
+        f"[hermes-swarm] You are now the COORDINATOR of swarm {swarm['id']} in this conversation.",
+        f"Task: {task.strip()}",
+    ]
+    if context_text:
+        header.append(f"Context: {context_text}")
+    turn = "\n".join(header) + "\n\n" + (
+        "Split the task into non-overlapping pieces (one worker per file/package/track), pick "
+        "worker names (@parser, @api-tests, or a pool @fix-1..@fix-4), and call swarm_dispatch "
+        "with one task per worker. Every brief must say what it owns, what it must not touch and "
+        "what done means. Add one @verifier per 2-4 workers. Then end your turn: finished "
+        "children sleep at zero token cost and re-enter when they finish; worker @mentions queue "
+        "deliveries that you drain with swarm_relay.\n\n"
+        "Reminder: this protocol is prompt-level guidance; you coordinate and never do the "
+        "technical work yourself. Quota: every active worker is a full agent session."
+    )
+    try:
+        injected = bool(ctx.session.inject(turn))
+    except Exception:
+        injected = False
+    return {"swarm": swarm, "key": key, "injected": injected, "bind_warning": bind_warning}
+
+
+def _create_swarm(
+    ctx: ToolCall, handle: rt.Runtime, task: str, context: str,
+    card_id: str, board_slug: str,
+) -> dict | ToolError:
+    """swarm_admin action=create: headless equivalent of ``/swarm <task>``."""
+    if _is_delegated_child(ctx):
+        return ToolError(
+            "A delegated child cannot create a swarm; only the top-level coordinator chat may.",
+            {"reason": "delegated_child"},
+        )
+    task_text = (task or "").strip()
+    if not task_text:
+        return ToolError("action='create' needs a non-empty task.", {"reason": "missing_task"})
+    existing = find_swarm_for_coordinator(ctx, handle)
+    if existing is not None:
+        return ToolError(
+            f"A swarm is already active here ({existing['id']}). Use /swarm add to queue a worker, "
+            "or /swarm stop before starting another.",
+            {"reason": "swarm_exists", "swarm_id": existing["id"]},
+        )
+    try:
+        started = start_swarm(
+            ctx, handle, task_text, context=context or "", card_id=card_id,
+            board_slug=board_slug, conv_key=_caller_key(ctx),
+        )
+    except SwarmExists as exc:
+        return ToolError(
+            f"A swarm is already active here ({exc.swarm_id}). Use /swarm add to queue a worker, "
+            "or /swarm stop before starting another.",
+            {"reason": "swarm_exists", "swarm_id": exc.swarm_id},
+        )
+    swarm = started["swarm"]
+    result = {
+        "outcome": "created",
+        "swarm_id": swarm["id"],
+        "status": swarm["status"],
+        "swarm": {
+            "id": swarm["id"], "status": swarm["status"], "task": swarm["task"],
+            "card_id": swarm.get("card_id") or "", "board_slug": swarm.get("board_slug") or "",
+        },
+        "coordinator_turn_queued": bool(started["injected"]),
+        "roster": [],
+        "pending_deliveries": len(handle.board.pending_deliveries(swarm["id"])),
+    }
+    if card_id:
+        result["card_id"] = card_id
+        result["board"] = board_slug
+    if started["bind_warning"]:
+        result["warnings"] = [started["bind_warning"]]
+    return result
+
+
+# ---------------------------------------------------------------------------
 # swarm_admin
 # ---------------------------------------------------------------------------
 
@@ -1065,12 +1196,21 @@ def _kill_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, name: str) -> d
 
 def swarm_admin(
     ctx: ToolCall,
-    action: Literal["status", "kill", "stop", "land", "model", "sync"],
+    action: Literal["create", "status", "kill", "stop", "land", "model", "sync"],
     name: str = "",
     model: str = "",
+    task: str = "",
+    context: str = "",
+    card: str = "",
+    board: str = "",
 ) -> dict | ToolError:
     """Coordinator-only swarm administration.
 
+    create: start a new ACTIVE swarm bound to this session/conversation — the
+    headless equivalent of /swarm <task>. task is required; context is optional
+    background posted to the board and included in the coordinator turn; card
+    and board optionally bind a kanban card (same best-effort bind comment as
+    /swarm --card). Returns the swarm id and status.
     status: swarm status + roster. kill <name|all>: permanent tombstone (lands
     branch changes first; a conflict aborts the kill). stop [name]: retire a
     member (land-first when branch) or the whole swarm. land <name>: merge a
@@ -1083,6 +1223,10 @@ def swarm_admin(
     handle = _runtime()
     if handle is None:
         return ToolError("hermes-swarm runtime is not initialised", {"reason": "no_runtime"})
+    card_id = (card or "").strip()
+    board_slug = (board or "").strip()
+    if action == "create":
+        return _create_swarm(ctx, handle, task, context, card_id, board_slug)
     # Admin can still inspect / land a stopped swarm's unlanded branch worktrees.
     swarm = find_swarm_for_coordinator(ctx, handle, include_stopped=True)
     if swarm is None:
@@ -1091,7 +1235,7 @@ def swarm_admin(
             {"reason": "no_swarm"},
         )
     handle.remember_coordinator(swarm["id"], ctx.session)
-    board = handle.board
+    store = handle.board
     swarm_id = swarm["id"]
 
     if action == "status":
@@ -1099,26 +1243,26 @@ def swarm_admin(
             "swarm": {"id": swarm_id, "status": swarm["status"], "task": swarm["task"]},
             "roster": [
                 {k: m[k] for k in ("name", "role", "state", "grp", "model_pin", "worktree_mode", "branch")}
-                for m in board.members(swarm_id)
+                for m in store.members(swarm_id)
             ],
-            "pending_deliveries": len(board.pending_deliveries(swarm_id)),
+            "pending_deliveries": len(store.pending_deliveries(swarm_id)),
         }
     if action == "sync":
-        card_id = swarm.get("card_id") or ""
-        if not card_id:
+        bound_card = swarm.get("card_id") or ""
+        if not bound_card:
             return ToolError(
                 "No kanban card is bound to this swarm. Bind one with /swarm <task> --card <id>"
                 " or swarm_dispatch(card=...).",
                 {"reason": "no_card"},
             )
-        summary = kanban.bounded_summary(board, swarm)
-        err = kanban.comment(ctx.services, card_id, summary, swarm.get("board_slug") or "")
+        summary = kanban.bounded_summary(store, swarm)
+        err = kanban.comment(ctx.services, bound_card, summary, swarm.get("board_slug") or "")
         if err:
-            board.record_event(swarm_id, "kanban:sync_failed", detail=err[:300])
+            store.record_event(swarm_id, "kanban:sync_failed", detail=err[:300])
             return ToolError(f"kanban_comment failed: {err}",
-                             {"reason": "kanban_failed", "card_id": card_id})
-        board.record_event(swarm_id, "kanban:sync", detail=card_id)
-        return {"outcome": "synced", "swarm_id": swarm_id, "card_id": card_id,
+                             {"reason": "kanban_failed", "card_id": bound_card})
+        store.record_event(swarm_id, "kanban:sync", detail=bound_card)
+        return {"outcome": "synced", "swarm_id": swarm_id, "card_id": bound_card,
                 "board": swarm.get("board_slug") or "", "chars": len(summary)}
     if action == "model":
         if not name:
@@ -1127,7 +1271,7 @@ def swarm_admin(
     if action == "land":
         if not name:
             return ToolError("action='land' needs a member name.", {"reason": "missing_name"})
-        member = board.member(swarm_id, name)
+        member = store.member(swarm_id, name)
         if member is None:
             return ToolError(f"no member @{name}", {"reason": "unknown_member"})
         return _land_member(ctx, handle, swarm, member)
@@ -1137,7 +1281,7 @@ def swarm_admin(
             return ToolError("action='kill' needs a member name or 'all'.", {"reason": "missing_name"})
         if target == "all":
             results = []
-            for member in board.members(swarm_id):
+            for member in store.members(swarm_id):
                 if member["state"] == states.KILLED:
                     results.append({"name": member["name"], "outcome": "already_killed"})
                     continue
@@ -1148,7 +1292,7 @@ def swarm_admin(
     # action == "stop"
     target = (name or "").strip()
     if target:
-        member = board.member(swarm_id, target)
+        member = store.member(swarm_id, target)
         if member is None:
             return ToolError(f"no member @{name}", {"reason": "unknown_member"})
         if member["state"] == states.KILLED:
@@ -1164,13 +1308,13 @@ def swarm_admin(
             landed = land["outcome"]
         was_live = states.is_live(member["state"])
         if member["state"] != states.STOPPED:
-            board.set_member_state(swarm_id, target, states.STOPPED, "stopped")
+            store.set_member_state(swarm_id, target, states.STOPPED, "stopped")
         if member.get("subagent_id") and was_live:
-            board.queue_delivery(swarm_id, target, "stop", payload="stop")
+            store.queue_delivery(swarm_id, target, "stop", payload="stop")
         handle.pin(member.get("child_session_id") or "", "")
         return {"outcome": "stopped", "name": target, "landed": landed}
     results = []
-    for member in board.members(swarm_id):
+    for member in store.members(swarm_id):
         if member["state"] in (states.ACTIVE, states.WAITING):
             was_live = True
         else:
@@ -1179,26 +1323,26 @@ def swarm_admin(
             continue
         if member["state"] == states.STOPPED:
             continue
-        board.set_member_state(swarm_id, member["name"], states.STOPPED, "swarm stopped")
+        store.set_member_state(swarm_id, member["name"], states.STOPPED, "swarm stopped")
         if member.get("subagent_id") and was_live:
-            board.queue_delivery(swarm_id, member["name"], "stop", payload="swarm stop")
+            store.queue_delivery(swarm_id, member["name"], "stop", payload="swarm stop")
         handle.pin(member.get("child_session_id") or "", "")
         results.append(member["name"])
-    board.set_swarm_status(swarm_id, "stopped")
-    board.post(swarm_id, "coordinator", "swarm stopped", mentions=[])
-    board.record_event(swarm_id, "swarm:stopped", detail=",".join(results))
+    store.set_swarm_status(swarm_id, "stopped")
+    store.post(swarm_id, "coordinator", "swarm stopped", mentions=[])
+    store.record_event(swarm_id, "swarm:stopped", detail=",".join(results))
     stop_warning = ""
-    card_id = swarm.get("card_id") or ""
-    if card_id:
-        stopped_swarm = board.swarm(swarm_id) or swarm
-        err = kanban.sync_card(ctx.services, board, stopped_swarm)
+    bound_card = swarm.get("card_id") or ""
+    if bound_card:
+        stopped_swarm = store.swarm(swarm_id) or swarm
+        err = kanban.sync_card(ctx.services, store, stopped_swarm)
         if err:
-            stop_warning = f"kanban stop summary failed for card {card_id}: {err}"
-            board.record_event(swarm_id, "kanban:stop_failed", detail=err[:300])
+            stop_warning = f"kanban stop summary failed for card {bound_card}: {err}"
+            store.record_event(swarm_id, "kanban:stop_failed", detail=err[:300])
         else:
-            board.record_event(swarm_id, "kanban:stop_sync", detail=card_id)
+            store.record_event(swarm_id, "kanban:stop_sync", detail=bound_card)
     result = {"outcome": "stopped", "swarm_id": swarm_id, "retired": results,
-              "unlanded_branches": [m["name"] for m in board.members(swarm_id)
+              "unlanded_branches": [m["name"] for m in store.members(swarm_id)
                                     if m["state"] == states.STOPPED and m["worktree_mode"] == "branch"]}
     if stop_warning:
         result["warnings"] = [stop_warning]
@@ -1208,7 +1352,8 @@ def swarm_admin(
 # Re-exported for the commands module.
 __all__ = [
     "DispatchTask", "swarm_dispatch", "swarm_post", "swarm_read", "swarm_relay",
-    "swarm_admin", "post_to_board", "call_delegate", "run_terminal", "find_swarm_for_coordinator",
-    "find_member_for_caller", "resolve_worktree_choice", "_setup_worktree", "_derive_group",
-    "_relay_spawn", "_relay_control", "_land_member", "_kill_member", "_set_model", "_guard",
+    "swarm_admin", "start_swarm", "post_to_board", "call_delegate", "run_terminal",
+    "find_swarm_for_coordinator", "find_member_for_caller", "resolve_worktree_choice",
+    "_setup_worktree", "_derive_group", "_relay_spawn", "_relay_control", "_land_member",
+    "_kill_member", "_set_model", "_guard",
 ]

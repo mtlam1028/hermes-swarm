@@ -6,7 +6,24 @@ entry summarizes the pane/backend upgrade audited in
 `SPEC.md` (PANE-1..13 + BACKEND-1..4) and `VERIFY.md` (independent
 verification, final **PASS**).
 
-## Unreleased — wave-2 pane usability (Antigravity UX audit)
+## 0.5.0 — 2026-12-29
+
+Headless swarm creation surface: `swarm_admin action=create` starts an ACTIVE
+swarm bound to the calling session/conversation — the tool-call equivalent of
+`/swarm <task>`. Args: `task` (required), `context` (optional background posted
+to the board and included in the coordinator turn), `card` and `board` (optional
+kanban bind with the same best-effort bind comment as `/swarm --card`). Returns
+`{outcome: "created", swarm_id, status, swarm, coordinator_turn_queued, ...}`.
+Refuses an empty task, an already-active swarm in the same conversation, and
+delegated children. The shared start path lives in `tools.start_swarm` and is
+also used by `commands._start`, so `/swarm <task>` and the tool cannot diverge.
+Existing actions (status/kill/stop/land/model/sync) are unchanged.
+Tests: new `tests/test_swarm_admin_create.py` (19 tests: create happy path,
+refusal paths, tool schema, existing-action regression); full suite **247
+Python tests green**. This release also includes the wave-2 pane usability work
+below.
+
+### wave-2 pane usability (Antigravity UX audit)
 
 Applied the verified wave-1 findings (`docs/ux/pane-ux-audit.md`,
 `docs/ux/antigravity-study.md`, `docs/ux/feasibility.md`) to the opt-in Desktop

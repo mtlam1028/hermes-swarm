@@ -29,7 +29,7 @@ def register(plugin: Plugin) -> None:
     )
     plugin.tool(
         tools.swarm_admin,
-        summary="Administer the swarm (status/kill/stop/land/model)",
+        summary="Administer the swarm (create/status/kill/stop/land/model/sync)",
     )
     plugin.command(
         "swarm",

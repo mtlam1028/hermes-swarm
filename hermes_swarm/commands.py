@@ -114,47 +114,21 @@ def _start(ctx: CommandContext, handle: rt.Runtime, task: str,
         # `/swarm ""` must not create a swarm with an empty task (it would then block
         # the real `/swarm <task>` behind "already active").
         return USAGE
-    cwd = ctx.session.cwd or ""
     try:
-        swarm = handle.board.create_swarm(
-            conv_key=key, session_id=ctx.session_id, session_key=ctx.session_key,
-            task=task.strip(), cwd=cwd, card_id=card_id, board_slug=board_slug,
+        started = T.start_swarm(
+            ctx, handle, task, card_id=card_id, board_slug=board_slug, conv_key=key,
         )
     except SwarmExists as exc:
         return (
             f"A swarm is already active here ({exc.swarm_id}). Use /swarm add to queue a worker, "
             "or /swarm stop before starting another."
         )
-    handle.remember_coordinator(swarm["id"], ctx.session)
-    handle.board.post(swarm["id"], "user", task.strip(), mentions=[])
-    handle.board.record_event(swarm["id"], "swarm:started", detail=key[:24])
-    bind_note = ""
-    if card_id:
-        err = kanban.comment(ctx.services, card_id, kanban.bind_body(swarm), board_slug)
-        if err:
-            handle.board.record_event(swarm["id"], "kanban:bind_failed", detail=err[:300])
-            bind_note = (
-                f" WARNING: kanban bind comment failed for card {card_id}: {err}."
-                " The swarm is bound; use swarm_admin action=sync to retry."
-            )
-        else:
-            handle.board.record_event(swarm["id"], "kanban:bind", detail=card_id)
-    turn = (
-        f"[hermes-swarm] You are now the COORDINATOR of swarm {swarm['id']} in this conversation.\n"
-        f"Task: {task.strip()}\n\n"
-        "Split the task into non-overlapping pieces (one worker per file/package/track), pick "
-        "worker names (@parser, @api-tests, or a pool @fix-1..@fix-4), and call swarm_dispatch "
-        "with one task per worker. Every brief must say what it owns, what it must not touch and "
-        "what done means. Add one @verifier per 2-4 workers. Then end your turn: finished "
-        "children sleep at zero token cost and re-enter when they finish; worker @mentions queue "
-        "deliveries that you drain with swarm_relay.\n\n"
-        "Reminder: this protocol is prompt-level guidance; you coordinate and never do the "
-        "technical work yourself. Quota: every active worker is a full agent session."
-    )
-    injected = _inject(ctx, turn)
+    swarm = started["swarm"]
+    bind_note = f" WARNING: {started['bind_warning']}" if started["bind_warning"] else ""
     card_note = f" Bound to kanban card {card_id}." if card_id else ""
     return (
-        f"Swarm {swarm['id']} started.{card_note} Coordinator turn {'queued' if injected else 'NOT queued'}.{bind_note}\n"
+        f"Swarm {swarm['id']} started.{card_note} Coordinator turn "
+        f"{'queued' if started['injected'] else 'NOT queued'}.{bind_note}\n"
         + _state_line(handle, swarm)
     )
 

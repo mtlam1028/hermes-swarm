@@ -100,7 +100,11 @@ Tools (called by the coordinator model):
   deliveries.
 - `swarm_relay()` — coordinator-only; drains queued spawn/wake/steer/stop/land/
   kill/model deliveries with state-machine guards.
-- `swarm_admin(action, name, model)` — `status | kill | stop | land | model | sync`.
+- `swarm_admin(action, name, model, task, context, card, board)` —
+  `create | status | kill | stop | land | model | sync`. `create` starts an
+  ACTIVE swarm bound to the calling session/conversation from a headless tool
+  call (the `/swarm <task>` equivalent; `task` required, `context` optional,
+  `card`/`board` optional kanban bind) and returns the swarm id + status.
   `sync` posts a bounded roster + recent-board summary to the bound kanban card.
 
 Worker protocol (written into each worker's goal): post findings to the board
