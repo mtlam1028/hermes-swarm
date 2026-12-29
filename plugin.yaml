@@ -1,5 +1,5 @@
 name: hermes-swarm
-version: "0.3.0"
+version: "0.4.0"
 description: "Antigravity-style /swarm for Hermes: a coordinator splits work across named workers with clean context, a public append-only board, mention routing that wakes idle children, @verifier and deterministic @monitor roles, hop-capped relays, permanent kill tombstones and per-worker share/branch worktrees with conflict-safe land. Optional kanban card binding (/swarm --card, swarm_admin sync) posts best-effort progress comments to a bound card via the public kanban_comment tool. The optional read-only Desktop pane keeps the animated swarm stage and adds Antigravity-style Board / Members / Graph tabs: post search/member-filter/follow/unread-divider, coordinator-first member grouping with search, and a weighted mention graph with step/play/Live replay."
 author: "mtlam1028"
 license: MIT

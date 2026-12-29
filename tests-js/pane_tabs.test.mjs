@@ -111,7 +111,7 @@ const {
   filterBoardPosts, unreadDividerIndex, deriveBoardView,
   memberGroup, latestPostBy, snippet, memberRow, deriveMembersView,
   graphNodeNames, edgesFromPosts, edgesFromMentions,
-  clampReplayCursor, stepReplayCursor, deriveGraphView
+  clampReplayCursor, stepReplayCursor, deriveGraphView, buildGraphRenderModel, FLOW_TTL_MS
 } = mod
 
 // ---- tab switching --------------------------------------------------------
@@ -302,12 +302,29 @@ await test('graph Live returns the full accumulated graph; nodes include coordin
   assert.equal(live.applied, live.total)
   assert.deepEqual(edgeMap(live.edges), edgeMap(edgesFromMentions(mentions)))
   const names = graphNodeNames(roster, posts, mentions)
-  for (const expected of ['coordinator', 'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'all']) {
+  for (const expected of ['coordinator', 'alpha', 'beta', 'gamma', 'delta', 'epsilon']) {
     assert.ok(names.includes(expected), `graph must include node ${expected}`)
   }
+  // PANE-8: @all is a broadcast halo, NOT a graph node; prose tokens are dropped.
+  assert.ok(!names.includes('all'), '@all must be a broadcast halo, not a node')
+  assert.ok(live.edges.some((e) => e.to === 'all'), 'broadcast edge still accumulated')
   assert.equal(live.nodes.length, names.length)
   // default (no replay state) is Live
   assert.equal(deriveGraphView(posts, roster, mentions).mode, 'live')
+})
+
+await test('PANE-4.4: live graph flowing accent expires after FLOW_TTL_MS (time TTL, not post-count)', () => {
+  const view = deriveGraphView(posts, roster, mentions, { mode: 'live' })
+  const base = { roster, posts, mentions, animationEnabled: true }
+  // fresh activity (now within TTL of recencyAt) -> recent edges flow
+  const fresh = buildGraphRenderModel(view, { ...base, now: 50000, recencyAt: 50000 })
+  assert.ok(fresh.edges.some((e) => e.flowing), 'fresh activity animates recent edges')
+  // after the TTL with no new posts and no transient flows -> 0 flowing edges
+  const expired = buildGraphRenderModel(view, { ...base, now: 50000 + FLOW_TTL_MS + 1, recencyAt: 50000 })
+  assert.equal(expired.edges.filter((e) => e.flowing).length, 0, 'flowing accent decays to 0 after TTL')
+  // a transient flow keeps its own edge alive past the recency TTL
+  const riding = buildGraphRenderModel(view, { ...base, now: 50000 + FLOW_TTL_MS + 1, recencyAt: 50000, flows: [{ from: 'alpha', to: 'beta', seq: 5 }] })
+  assert.ok(riding.edges.some((e) => e.from === 'alpha' && e.to === 'beta' && e.flowing), 'transient flow edge stays live')
 })
 
 await cleanup()

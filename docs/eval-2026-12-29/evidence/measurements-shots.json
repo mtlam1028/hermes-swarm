@@ -1,0 +1,199 @@
+{
+  "scenarios": [
+    {
+      "name": "af0094c820a3-running-8-members",
+      "steps": [
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/01-board-running.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/02-members-running.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/03-graph-live.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/04-graph-replay-0.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/05-graph-replay-6.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/06-graph-replay-playing.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/07-stage-new-post-flow.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/07b-stage-closeup.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/08-stage-state-transitions.png"
+      ],
+      "board": {
+        "postCount": 17,
+        "totalTextChars": 30255,
+        "paneScrollHeight": 20806,
+        "paneClientHeight": 900,
+        "lastPostBelowFold": true,
+        "scrollTop": 0
+      },
+      "graph": {
+        "nodes": 12,
+        "edges": 30,
+        "animatedEdgesInLiveMode": 0,
+        "names": [
+          "coordinator",
+          "mem",
+          "dispatch",
+          "cost",
+          "ssh",
+          "cards",
+          "storage",
+          "verify-a",
+          "verify-b",
+          "user",
+          "all",
+          "file"
+        ],
+        "labelOverlaps": [],
+        "countOverlaps": 12,
+        "countOverlapSample": [
+          [
+            "3@0",
+            "2@5"
+          ],
+          [
+            "3@1",
+            "2@3"
+          ],
+          [
+            "2@2",
+            "1@16"
+          ],
+          [
+            "2@4",
+            "1@21"
+          ],
+          [
+            "2@6",
+            "2@10"
+          ],
+          [
+            "2@6",
+            "1@24"
+          ],
+          [
+            "2@7",
+            "2@9"
+          ],
+          [
+            "2@10",
+            "1@24"
+          ]
+        ]
+      },
+      "flowDot": {
+        "dotCount": 2,
+        "flowLineCount": 2,
+        "dots": [
+          {
+            "edge": {
+              "x1": "120",
+              "y1": "30",
+              "x2": "120",
+              "y2": "98"
+            },
+            "dotCenter": {
+              "x": 123.25,
+              "y": 325.05882263183594
+            },
+            "distToEdgeLinePx": 36.8,
+            "distToDoubleOffsetLinePx": 183.8,
+            "verdict": "off-edge"
+          },
+          {
+            "edge": {
+              "x1": "120",
+              "y1": "30",
+              "x2": "120",
+              "y2": "98"
+            },
+            "dotCenter": {
+              "x": 244.0174331665039,
+              "y": 359.01206970214844
+            },
+            "distToEdgeLinePx": 84,
+            "distToDoubleOffsetLinePx": 63,
+            "verdict": "off-edge"
+          }
+        ]
+      },
+      "activity": [
+        "↝ mem → @coordinator (mention)",
+        "↝ mem → @ssh (mention)"
+      ],
+      "followScroll": {
+        "scrollTop": 0,
+        "lastPostBelowFold": true,
+        "lastPostSeq": "#96 mem → @coordinator @ssh · 02:57:25"
+      },
+      "transitions": {
+        "rings": [
+          "hs-swarm-transition hs-transition-finished",
+          "hs-swarm-transition hs-transition-woke"
+        ],
+        "activity": [
+          "@mem active → waiting (finished)",
+          "@dispatch waiting → active (woke)"
+        ]
+      },
+      "errors": []
+    },
+    {
+      "name": "81e283842ac8-this-swarm",
+      "steps": [
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/09-this-swarm-board.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/10-flow-to-unborn-member.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/11-this-swarm-graph.png"
+      ],
+      "stage": {
+        "nodeLabels": [
+          "core",
+          "eval"
+        ],
+        "coreLabel": "core",
+        "ariaLabel": "Swarm 81e283842ac8 activity: running"
+      },
+      "flowToUnborn": {
+        "flowLines": [],
+        "dots": 0,
+        "note": "target @pane is not in roster; pointFor falls back to CENTER (120,98) labeled core"
+      },
+      "graphNames": [
+        "coordinator",
+        "eval",
+        "user",
+        "pane",
+        "api",
+        "verifier"
+      ],
+      "errors": []
+    },
+    {
+      "name": "fe017ba3164f-stopped",
+      "steps": [
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/12-stopped-idle.png",
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/13-stopped-graph.png"
+      ],
+      "idle": {
+        "animatedElements": 0,
+        "status": true
+      },
+      "errors": []
+    },
+    {
+      "name": "reduced-motion",
+      "steps": [
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/14-reduced-motion.png"
+      ],
+      "reduced": {
+        "animatedElements": 0,
+        "motionLabel": true,
+        "playDisabled": true
+      },
+      "errors": []
+    },
+    {
+      "name": "empty-first-paint",
+      "steps": [
+        "/opt/data/hermes-swarm/docs/eval-2026-12-29/evidence/15-first-paint-no-fixture.png"
+      ],
+      "firstPaintText": "No swarm in this profile yet. Start one with /swarm <task> in a chat."
+    }
+  ],
+  "measurements": {}
+}
