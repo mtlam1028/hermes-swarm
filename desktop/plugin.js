@@ -455,6 +455,8 @@ const POLL_MS = 2000
 const FLOW_STAGGER_MS = 150
 const RECENT_POST_WINDOW = 12
 const ACTIVITY_CAP = 8
+// UXD-1: durable activity buffer (text history), independent of animation TTLs.
+export const ACTIVITY_BUFFER_CAP = 60
 export const PANE_TABS = ['board', 'members', 'graph']
 export const BOARD_WINDOW_LIMIT = 200
 export const REPLAY_STEP_MS = 700
@@ -1028,15 +1030,77 @@ export function eventActivityText(event) {
   if (kind === 'land:ok' || kind === 'land:joined') return `${member} landed`
   if (kind === 'land:conflict_aborted') return `${member} land aborted (conflict)`
   if (kind.indexOf('land:') === 0) return `${member} ${kind.slice(5)}`
+  if (kind === 'child:stopped') return `${member || 'worker'} stopped${detail ? ` · ${snippet(detail, 40)}` : ''}`
+  if (kind === 'relay:action_issued') return `asked ${member || 'worker'} to continue${detail ? ` · ${snippet(detail, 28)}` : ''}`
+  if (kind === 'hop_cap_escalated') return `${member || 'worker'} hit the hop cap — coordinator notified`
+  if (kind === 'monitor:nudge') return `quiet for a while — @monitor nudged the coordinator${detail ? ` · ${snippet(detail, 24)}` : ''}`
+  if (kind === 'seam:delegate_nested_unavailable') return `handoff refused${member ? ` for ${member}` : ''} — host cannot dispatch nested work`
+  if (kind === 'swarm:started') return `swarm started${member ? ` (${member})` : ''}`
+  if (kind === 'swarm:stopped') return `swarm stopped${member ? ` (${member})` : ''}`
+  if (kind.indexOf('guard:') === 0) return `guard ${kind.slice(6)}${member ? ` ${member}` : ''}`
   return `${kind}${member ? ` ${member}` : ''}${detail ? `: ${snippet(detail, 60)}` : ''}`
+}
+
+// UXD-1: durable event-derived activity rows. One row per event id (a wake /
+// steer / stop / dispatch that emits both a ring and a packet cue is printed
+// ONCE), sorted newest-first by monotonic event id, with the event's own
+// created_at (seconds -> ms) rather than the transient cue clock.
+export function eventKindClass(kind) {
+  const k = String(kind || '')
+  if (k === 'dispatch:ok' || k === 'added' || k === 'child:started') return 'hs-transition-text-spawned'
+  if (k === 'relay:wake' || k === 'child:woken') return 'hs-transition-text-woke'
+  if (k === 'relay:steer') return 'hs-transition-text-steered'
+  if (k === 'relay:stop' || k === 'relay:stop_after_bind' || k === 'child:stopped_in_state') return 'hs-transition-text-stopped'
+  if (k === 'child:finished_again') return 'hs-transition-text-finished'
+  if (k.indexOf('state:') === 0) {
+    const to = k.slice(6).split('->')[1] || ''
+    return `hs-transition-text-${stateRingKind(to)}`
+  }
+  if (k.indexOf('land:') === 0) return 'hs-transition-text-land'
+  return 'hs-transition-text-note'
+}
+
+export function durableActivityRow(event) {
+  const id = Number(event && event.id) || 0
+  const created = Number(event && event.created_at)
+  return {
+    id: `evt-${id}`,
+    eventId: id,
+    text: eventActivityText(event),
+    kindClass: eventKindClass(event && event.kind),
+    time: Number.isFinite(created) && created > 0 ? created * 1000 : 0
+  }
+}
+
+export function buildDurableActivity(events, limit) {
+  const cap = Number(limit) > 0 ? Number(limit) : ACTIVITY_BUFFER_CAP
+  const byId = new Map()
+  for (const ev of (Array.isArray(events) ? events : [])) {
+    if (!ev || ev.id === undefined || ev.id === null) continue
+    byId.set(Number(ev.id) || 0, ev)
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (Number(b.id) || 0) - (Number(a.id) || 0))
+    .slice(0, cap)
+    .map(durableActivityRow)
 }
 
 export function buildActivityFeed(anim) {
   const cues = Array.isArray(anim && anim.eventCues) ? anim.eventCues : null
   if (cues && cues.length) {
-    return cues.slice()
+    // UXD-6/1: a single event can emit BOTH a ring and a packet cue (wake /
+    // steer / stop / dispatch). Print the event once, preferring the ring cue.
+    const seenEvents = new Set()
+    const rows = []
+    const sorted = cues.slice()
       .sort((a, b) => ((b.at || 0) - (a.at || 0)) || ((b.eventId || 0) - (a.eventId || 0)))
-      .map((cue) => ({
+    for (const cue of sorted) {
+      if (cue && cue.eventId !== undefined && cue.eventId !== null) {
+        const eid = Number(cue.eventId) || 0
+        if (seenEvents.has(eid)) continue
+        seenEvents.add(eid)
+      }
+      rows.push({
         id: cue.id,
         text: eventActivityText({ kind: cue.kind, member: cue.member, detail: cue.detail }),
         kindClass: cue.cue === 'ring' ? `hs-transition-text-${cue.ringKind}`
@@ -1044,7 +1108,9 @@ export function buildActivityFeed(anim) {
             : cue.cue === 'land' ? 'hs-transition-text-land'
               : 'hs-transition-text-note',
         time: cue.at
-      }))
+      })
+    }
+    return rows
   }
   const items = []
   const flows = Array.isArray(anim && anim.flows) ? anim.flows : []
@@ -1184,7 +1250,11 @@ export function postMatchesMember(post, member) {
 
 export function filterBoardPosts(posts, options) {
   const opts = options || {}
-  return sortPostsAscending(posts).filter((post) => postMatchesSearch(post, opts.search) && postMatchesMember(post, opts.member))
+  const postSeq = Number(opts.postSeq) || 0
+  return sortPostsAscending(posts).filter((post) => {
+    if (postSeq > 0 && Number(post.seq) !== postSeq) return false
+    return postMatchesSearch(post, opts.search) && postMatchesMember(post, opts.member)
+  })
 }
 
 export function unreadDividerIndex(posts, lastViewedSeq) {
@@ -1198,14 +1268,15 @@ export function unreadDividerIndex(posts, lastViewedSeq) {
 
 export function deriveBoardView(posts, options) {
   const opts = options || {}
-  const filtered = filterBoardPosts(posts, { search: opts.search, member: opts.member })
+  const filtered = filterBoardPosts(posts, { search: opts.search, member: opts.member, postSeq: opts.postSeq })
   const follow = Boolean(opts.follow)
   const lastViewedSeq = Number(opts.lastViewedSeq) || 0
   const dividerIndex = unreadDividerIndex(filtered, lastViewedSeq)
   const hasUnread = dividerIndex >= 0
   const newest = filtered.length ? Number(filtered[filtered.length - 1].seq) : 0
   const selectedSeq = follow && filtered.length ? newest : null
-  return { posts: filtered, follow, dividerIndex, hasUnread, selectedSeq, newestSeq: newest }
+  const postRef = Number(opts.postSeq) || 0
+  return { posts: filtered, follow, dividerIndex, hasUnread, selectedSeq, newestSeq: newest, postRef }
 }
 
 // ---- members helpers -------------------------------------------------------
@@ -1214,6 +1285,33 @@ export function memberGroup(state) {
   if (state === 'waiting') return 'standingBy'
   if (state === 'stopped' || state === 'killed') return 'retired'
   return 'standingBy'
+}
+
+// UXD-9: state is never colour-only — every row carries a text label.
+export function memberStateLabel(state) {
+  const s = String(state || '')
+  if (s === 'active') return 'working'
+  if (s === 'waiting') return 'standing by'
+  if (s === 'stopped') return 'stopped'
+  if (s === 'killed') return 'killed'
+  if (s === 'blocked') return 'blocked'
+  if (!s) return 'unknown'
+  return s
+}
+
+// P4 (optional): per-member "Worked for" event trail (oldest first).
+export function eventsForMember(events, name) {
+  const target = stripAt(name)
+  if (!target) return []
+  return (Array.isArray(events) ? events : [])
+    .filter((ev) => {
+      if (!ev) return false
+      const owner = stripAt(ev.member || '')
+      if (owner === target) return true
+      return target === 'coordinator' && !owner
+    })
+    .slice()
+    .sort((a, b) => ((Number(a.created_at) || 0) - (Number(b.created_at) || 0)) || ((Number(a.id) || 0) - (Number(b.id) || 0)))
 }
 
 export function latestPostBy(posts, name) {
@@ -1237,6 +1335,7 @@ export function memberRow(member, posts) {
     owns: String((member && member.owns) || ''),
     avoid: String((member && member.avoid) || ''),
     done_when: String((member && member.done_when) || ''),
+    child_session_id: String((member && (member.child_session_id || member.session_id || member.subagent_id)) || ''),
     latestSeq: latest ? Number(latest.seq) : 0,
     lastSnippet: latest ? snippet(plainText(latest.text), 80) : ''
   }
@@ -1251,16 +1350,21 @@ export function deriveMembersView(roster, posts, options) {
     return row.name.toLowerCase().indexOf(search) >= 0 || row.role.toLowerCase().indexOf(search) >= 0
   }
   const coordinatorLatest = latestPostBy(posts, 'coordinator')
+  // UXD-9: derive the coordinator's state from the swarm status instead of
+  // hard-coding 'active' (a stopped swarm showed a blue active coordinator).
+  const swarmStatus = String(opts.swarmStatus || opts.status || '')
+  const coordinatorState = !swarmStatus ? 'active' : (swarmStatus === 'running' ? 'active' : 'stopped')
   const coordinatorRow = {
     name: 'coordinator',
     role: 'coordinator',
-    state: 'active',
+    state: coordinatorState,
     group: '',
     model: 'inherited',
     brief: '',
     owns: '',
     avoid: '',
     done_when: '',
+    child_session_id: '',
     latestSeq: coordinatorLatest ? Number(coordinatorLatest.seq) : 0,
     lastSnippet: coordinatorLatest ? snippet(plainText(coordinatorLatest.text), 80) : ''
   }
@@ -1304,6 +1408,30 @@ export function edgesFromMentions(mentions) {
     const parts = key.split('->')
     return { id: key, from: parts[0], to: parts[1], count: map[key] }
   })
+}
+
+// ---- swarm switcher helpers (UXD-5 / P3) -----------------------------------
+// /board already returns `swarms[]` (created_at DESC); the pane picker labels
+// each entry with a short id, status and a one-line task, and defaults to the
+// newest running swarm when one exists, else the newest swarm.
+export function swarmPickerLabel(swarm, max) {
+  const s = swarm || {}
+  const idShort = String(s.id || '').slice(0, 8) || '?'
+  const status = String(s.status || 'unknown')
+  const task = snippet(s.task || '(no task)', Number(max) > 0 ? Number(max) : 48)
+  return `${idShort} · ${status} — ${task}`
+}
+
+export function pickDefaultSwarm(swarms) {
+  const list = (Array.isArray(swarms) ? swarms : []).filter((s) => s && s.id)
+  if (!list.length) return null
+  return list.find((s) => s.status === 'running') || list[0]
+}
+
+export function swarmOptionList(swarms, fallbackSwarm) {
+  const list = (Array.isArray(swarms) ? swarms : []).filter((s) => s && s.id)
+  if (list.length) return list
+  return fallbackSwarm && fallbackSwarm.id ? [fallbackSwarm] : []
 }
 
 // graphNodeNames excludes @all (broadcast halo, not a node) and prose tokens /
@@ -1562,6 +1690,7 @@ export function buildStageChildren(anim, board, options) {
   const eventCues = Array.isArray(anim && anim.eventCues) ? anim.eventCues : []
   const animationEnabled = Boolean(anim && anim.animationEnabled)
   const pending = opts.pending || {}
+  const onSelectMember = typeof opts.onSelectMember === 'function' ? opts.onSelectMember : null
   const geo = opts.geometry || null
   const center = geo ? { x: geo.cx, y: geo.cy } : CENTER
   const nodeByName = {}
@@ -1684,7 +1813,9 @@ export function buildStageChildren(anim, board, options) {
     if (pendingCount > 0) {
       nodeChildren.push(jsx('circle', { cx: 9, cy: -9, r: 3, className: 'hs-swarm-pending-dot', children: jsx('title', { children: `${pendingCount} queued delivery(ies)` }, 'pt') }, 'pending'))
     }
-    children.push(jsxs('g', { className: `hs-swarm-node hs-motion-${node.motion}${spawn}`, style: { transform: `translate(${item.x}px, ${item.y}px)` }, children: nodeChildren }, `node-${item.name}`))
+    const nodeProps = { className: `hs-swarm-node hs-motion-${node.motion}${spawn}`, style: { transform: `translate(${item.x}px, ${item.y}px)` }, children: nodeChildren }
+    if (onSelectMember) nodeProps.onClick = () => onSelectMember(item.name)
+    children.push(jsxs('g', nodeProps, `node-${item.name}`))
   })
 
   for (const name of layout.staged) {
@@ -1810,11 +1941,30 @@ const SWARM_TABS_CSS = `
 .hs-post-recips { display: flex; gap: 2px; overflow: hidden; flex: 0 1 auto; min-width: 0; }
 .hs-post-seqtime { margin-left: auto; flex: none; white-space: nowrap; color: var(--ui-text-tertiary); font-size: 10px; }
 .hs-chip { display: inline-block; font-size: 10px; line-height: 1.4; padding: 0 4px; border-radius: 4px; background: var(--ui-bg-tertiary, rgba(148,163,184,0.14)); color: var(--ui-text-secondary); white-space: nowrap; }
+.hs-chip-btn { border: none; cursor: pointer; font-family: inherit; }
+.hs-chip-btn:hover { filter: brightness(1.25); }
 .hs-chip-mention { color: var(--ui-accent); }
 .hs-chip-ref { color: #a855f7; }
 .hs-chip-more { color: var(--ui-text-tertiary); }
 .hs-chip-owns { color: #22c55e; }
+.hs-chip-avoid { color: #ef4444; }
 .hs-chip-done { color: #2dd4bf; }
+.hs-swarm-task { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-tertiary); }
+.hs-swarm-status-chip { text-transform: lowercase; }
+.hs-swarm-status-running { color: #22c55e; }
+.hs-swarm-status-stopped { color: #94a3b8; }
+.hs-swarm-member-clickable { cursor: pointer; }
+.hs-swarm-member-clickable:hover { border-color: var(--ui-accent); }
+.hs-swarm-state-word { font-size: 10px; color: var(--ui-text-tertiary); white-space: nowrap; }
+.hs-swarm-state-word-active { color: #38bdf8; }
+.hs-swarm-state-word-waiting { color: #f59e0b; }
+.hs-swarm-state-word-killed { color: #ef4444; }
+.hs-swarm-state-word-blocked { color: #ef4444; }
+.hs-swarm-graph-gnode { cursor: pointer; }
+.hs-swarm-graph-stage .hs-swarm-node { cursor: pointer; }
+.hs-swarm-filter-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+button.hs-post-author { background: none; border: none; padding: 0; cursor: pointer; font-family: inherit; }
+.hs-swarm-worked { display: flex; flex-direction: column; gap: 1px; border-left: 2px solid var(--ui-stroke-secondary); padding-left: 6px; margin-top: 2px; font-size: 10px; }
 .hs-swarm-post-bodywrap { font-size: 12px; }
 .hs-swarm-post-body { white-space: pre-wrap; word-break: break-word; color: var(--ui-text-primary); }
 .hs-clamped { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; mask-image: linear-gradient(#000 70%, transparent); -webkit-mask-image: linear-gradient(#000 70%, transparent); }
@@ -1852,7 +2002,7 @@ const SWARM_TABS_CSS = `
 .hs-swarm-tabbody { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
 .hs-swarm-board { flex: 1; min-height: 0; }
 .hs-swarm-feed { flex: 1; min-height: 80px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
-.hs-swarm-activity { display: flex; flex-direction: column; gap: 1px; font-size: 10px; max-height: 96px; overflow-y: auto; }
+.hs-swarm-activity { display: flex; flex-direction: column; gap: 1px; font-size: 10px; max-height: 96px; min-height: 44px; overflow-y: auto; }
 .hs-swarm-activity-item { display: flex; gap: 5px; align-items: baseline; }
 .hs-swarm-activity-time { color: var(--ui-text-tertiary); font-size: 9px; flex: none; }
 .hs-transition-text-woke { color: #22c55e; }
@@ -1896,7 +2046,7 @@ export function SwarmStage(props) {
     return () => controller.dispose()
   }, [])
   const geo = stageGeometry(size.width)
-  const children = buildStageChildren(props.anim, props.data, { pending: props.pending, geometry: geo })
+  const children = buildStageChildren(props.anim, props.data, { pending: props.pending, geometry: geo, onSelectMember: props.onSelectMember })
   return jsxs('div', { className: 'hs-swarm-stage', children: [
     jsx('style', { children: SWARM_ANIMATION_CSS }, 'hs-swarm-anim-css'),
     jsxs('svg', { viewBox: geo.viewBox, className: 'hs-swarm-svg', style: { height: `${geo.height}px` }, role: 'img', 'aria-label': 'Swarm interaction stage', children }, 'hs-swarm-svg')
@@ -1928,9 +2078,23 @@ function PostBody(props) {
   const expanded = Boolean(props.expanded)
   const clampable = needsClamp(text)
   const tokens = tokenizePostText(text)
-  const body = tokens.map((tok, i) => tok.type === 'text'
-    ? jsx('span', { children: tok.value }, `t-${i}`)
-    : jsx('span', { className: tok.type === 'mention' ? 'hs-chip hs-chip-mention' : 'hs-chip hs-chip-ref', children: tok.value }, `t-${i}`))
+  // UXD-7 / P10: mention (@name) and ref (#seq) chips are real buttons that
+  // filter the Board; when no handler is supplied they stay inert spans.
+  const body = tokens.map((tok, i) => {
+    if (tok.type === 'text') return jsx('span', { children: tok.value }, `t-${i}`)
+    if (tok.type === 'mention') {
+      const name = stripAt(tok.value)
+      if (typeof props.onMention === 'function') {
+        return jsx('button', { type: 'button', className: 'hs-chip hs-chip-mention hs-chip-btn', title: `Show posts from/to @${name}`, onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); props.onMention(name) }, children: tok.value }, `t-${i}`)
+      }
+      return jsx('span', { className: 'hs-chip hs-chip-mention', children: tok.value }, `t-${i}`)
+    }
+    const seq = Number(tok.value.replace('#', ''))
+    if (typeof props.onRef === 'function' && seq > 0) {
+      return jsx('button', { type: 'button', className: 'hs-chip hs-chip-ref hs-chip-btn', title: `Show post #${seq}`, onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); props.onRef(seq) }, children: tok.value }, `t-${i}`)
+    }
+    return jsx('span', { className: 'hs-chip hs-chip-ref', children: tok.value }, `t-${i}`)
+  })
   return jsxs('div', { className: 'hs-swarm-post-bodywrap', children: [
     jsx('div', { className: `hs-swarm-post-body${clampable && !expanded ? ' hs-clamped' : ''}`, children: body }, 'body'),
     clampable ? jsx('button', { className: 'hs-clamp-toggle', onClick: props.onToggle, children: expanded ? '▴ collapse' : '▾ expand' }, 'toggle') : null
@@ -1961,35 +2125,58 @@ function BoardTab(props) {
     const selected = view.selectedSeq === seq
     const chips = recipientChips(mentionNames(post), 3)
     const time = formatClock(Number(post.created_at) * 1000)
+    const author = String(post.author || 'coordinator')
+    const filterMember = typeof props.onFilterMember === 'function' ? props.onFilterMember : null
+    const filterRef = typeof props.onFilterRef === 'function' ? props.onFilterRef : null
     rows.push(jsxs('div', {
       className: `hs-swarm-post${selected ? ' hs-swarm-post-selected' : ''}`,
       onClick: () => props.onMarkRead(seq),
       children: [
         jsxs('div', { className: 'hs-swarm-post-meta', children: [
-          jsx('span', { className: 'hs-post-author', children: `@${post.author}` }, 'author'),
+          filterMember
+            ? jsx('button', { type: 'button', className: 'hs-post-author hs-chip-btn', title: `Show posts from/to @${author}`, onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); filterMember(author) }, children: `@${author}` }, 'author')
+            : jsx('span', { className: 'hs-post-author', children: `@${author}` }, 'author'),
           chips.visible.length ? jsxs('span', { className: 'hs-post-recips', children: [
-            ...chips.visible.map((n) => jsx('span', { className: 'hs-chip hs-chip-mention', children: `@${n}` }, `chip-${n}`)),
+            ...chips.visible.map((n) => filterMember
+              ? jsx('button', { type: 'button', className: 'hs-chip hs-chip-mention hs-chip-btn', title: `Show posts from/to @${n}`, onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); filterMember(n) }, children: `@${n}` }, `chip-${n}`)
+              : jsx('span', { className: 'hs-chip hs-chip-mention', children: `@${n}` }, `chip-${n}`)),
             chips.overflow ? jsx('span', { className: 'hs-chip hs-chip-more', title: `+${chips.overflow} more recipients`, children: `+${chips.overflow}` }, 'chip-more') : null
           ] }, 'recips') : null,
           jsx('span', { className: 'hs-post-seqtime', children: `#${seq}${time ? ` · ${time}` : ''}` }, 'seqtime')
         ] }, 'meta'),
-        jsx(PostBody, { text: post.text, expanded: Boolean(props.expandedPosts[seq]), onToggle: () => props.onToggleExpand(seq) }, 'body')
+        jsx(PostBody, {
+          text: post.text,
+          expanded: Boolean(props.expandedPosts[seq]),
+          onToggle: () => props.onToggleExpand(seq),
+          onMention: filterMember,
+          onRef: filterRef
+        }, 'body')
       ]
     }, `post-${seq}`))
   })
+  const filterChips = []
+  if (props.member) {
+    filterChips.push(jsx('button', { type: 'button', className: 'hs-chip hs-chip-mention hs-chip-btn', title: 'Clear member filter', onClick: () => { if (props.onClearFilters) props.onClearFilters() }, children: `@${props.member} ×` }, 'filter-chip-member'))
+  }
+  if (Number(props.postSeq) > 0) {
+    filterChips.push(jsx('button', { type: 'button', className: 'hs-chip hs-chip-ref hs-chip-btn', title: 'Clear post filter', onClick: () => { if (props.onClearFilters) props.onClearFilters() }, children: `#${Number(props.postSeq)} ×` }, 'filter-chip-post'))
+  }
+  const hasFilter = Boolean(props.search || props.member || Number(props.postSeq) > 0)
+  const emptyText = hasFilter ? 'No posts match — clear filters to see all.' : 'No posts yet — the coordinator\'s plan will appear here.'
   return jsxs('div', { className: 'hs-swarm-board flex flex-col gap-2', children: [
-    jsxs('div', { className: 'hs-swarm-fixed flex gap-1 items-center', children: [
+    jsxs('div', { className: 'hs-swarm-fixed flex gap-1 items-center flex-wrap', children: [
       jsx('input', { className: 'hs-swarm-input flex-1', placeholder: 'Search posts…', value: props.search, onChange: (e) => props.onSearch(e.target.value) }, 'board-search'),
       jsx('input', { className: 'hs-swarm-input', placeholder: 'Member…', value: props.member, onChange: (e) => props.onMember(e.target.value) }, 'board-member'),
       jsx('button', { className: `hs-swarm-btn${props.follow ? ' hs-swarm-btn-on' : ''}`, onClick: props.onToggleFollow, children: props.follow ? 'Follow: on' : 'Follow: off' }, 'board-follow')
     ] }, 'board-controls'),
+    filterChips.length ? jsx('div', { className: 'hs-swarm-fixed hs-swarm-filter-chips', children: filterChips }, 'board-filter-chips') : null,
     jsxs('div', {
       className: 'hs-swarm-feed',
       onScroll: (e) => {
         const el = e.target
         if (feedScroll) feedScroll.nearBottom = isNearBottom({ scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight })
       },
-      children: rows.length ? rows : [jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'No posts match.' }, 'empty')]
+      children: rows.length ? rows : [jsx('div', { className: 'text-(--ui-text-tertiary)', children: emptyText }, 'empty')]
     }, 'board-feed')
   ] }, 'board-tab')
 }
@@ -1998,32 +2185,78 @@ function MemberRowView(props) {
   const row = props.row
   const briefExpanded = Boolean(props.briefExpanded)
   const briefClampable = needsClamp(row.brief, 2)
-  return jsxs('div', { className: 'hs-swarm-member', children: [
-    jsxs('div', { className: 'flex items-center gap-1', children: [
-      jsx('span', { className: `hs-swarm-dot hs-swarm-state-${row.state || 'unknown'}` }, 'dot'),
-      jsx('span', { className: 'font-medium', children: `@${row.name}` }, 'name'),
-      jsx('span', { className: 'text-(--ui-text-tertiary)', children: row.role }, 'role'),
-      row.owns ? jsx('span', { className: 'hs-chip hs-chip-owns', title: `owns: ${row.owns}`, children: `owns: ${snippet(row.owns, 24)}` }, 'owns') : null,
-      row.done_when ? jsx('span', { className: 'hs-chip hs-chip-done', title: `done when: ${row.done_when}`, children: `done: ${snippet(row.done_when, 24)}` }, 'done') : null,
-      jsx('span', { className: 'text-(--ui-text-tertiary)', children: row.model }, 'model')
-    ] }, 'head'),
-    row.brief ? jsxs('div', { className: 'hs-swarm-member-briefwrap', children: [
-      jsx('div', { className: `hs-swarm-member-brief${briefClampable && !briefExpanded ? ' hs-clamp-2' : ''}`, children: plainText(row.brief) }, 'brief'),
-      briefClampable ? jsx('button', { className: 'hs-clamp-toggle', onClick: props.onToggleBrief, children: briefExpanded ? '▴ collapse' : '▾ expand' }, 'brief-toggle') : null
-    ] }, 'briefwrap') : null,
-    row.lastSnippet ? jsx('div', { className: 'text-(--ui-text-tertiary)', children: `#${row.latestSeq} ${row.lastSnippet}` }, 'last') : null
-  ] }, `member-${row.name}`)
+  const clickable = typeof props.onOpen === 'function'
+  const workedCount = Number(props.workedCount) || 0
+  const workedOpen = Boolean(props.workedOpen)
+  const rowProps = {
+    className: `hs-swarm-member${clickable ? ' hs-swarm-member-clickable' : ''}`,
+    children: [
+      jsxs('div', { className: 'flex items-center gap-1 flex-wrap', children: [
+        jsx('span', { className: `hs-swarm-dot hs-swarm-state-${row.state || 'unknown'}` }, 'dot'),
+        jsx('span', { className: 'font-medium', children: `@${row.name}` }, 'name'),
+        jsx('span', { className: 'text-(--ui-text-tertiary)', children: row.role }, 'role'),
+        jsx('span', { className: `hs-swarm-state-word hs-swarm-state-word-${row.state || 'unknown'}`, children: memberStateLabel(row.state) }, 'state'),
+        row.owns ? jsx('span', { className: 'hs-chip hs-chip-owns', title: `owns: ${row.owns}`, children: `owns: ${snippet(row.owns, 24)}` }, 'owns') : null,
+        row.avoid ? jsx('span', { className: 'hs-chip hs-chip-avoid', title: `must not touch: ${row.avoid}`, children: `avoid: ${snippet(row.avoid, 24)}` }, 'avoid') : null,
+        row.done_when ? jsx('span', { className: 'hs-chip hs-chip-done', title: `done when: ${row.done_when}`, children: `done: ${snippet(row.done_when, 24)}` }, 'done') : null,
+        jsx('span', { className: 'text-(--ui-text-tertiary)', children: row.model }, 'model')
+      ] }, 'head'),
+      row.brief ? jsxs('div', { className: 'hs-swarm-member-briefwrap', children: [
+        jsx('div', { className: `hs-swarm-member-brief${briefClampable && !briefExpanded ? ' hs-clamp-2' : ''}`, children: plainText(row.brief) }, 'brief'),
+        briefClampable ? jsx('button', { className: 'hs-clamp-toggle', onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); props.onToggleBrief() }, children: briefExpanded ? '▴ collapse' : '▾ expand' }, 'brief-toggle') : null
+      ] }, 'briefwrap') : null,
+      row.lastSnippet ? jsx('div', { className: 'text-(--ui-text-tertiary)', children: `#${row.latestSeq} ${row.lastSnippet}` }, 'last') : null,
+      // P4: per-member event trail ("Worked for · N steps")
+      typeof props.onToggleWorked === 'function' && workedCount > 0
+        ? jsx('button', { type: 'button', className: 'hs-clamp-toggle', title: 'Show this member\'s event trail', onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation(); props.onToggleWorked() }, children: workedOpen ? `▴ Worked for · ${workedCount} steps` : `▾ Worked for · ${workedCount} steps` }, 'worked-toggle')
+        : null,
+      workedOpen && Array.isArray(props.workedEvents) && props.workedEvents.length
+        ? jsx('div', { className: 'hs-swarm-worked', children: props.workedEvents.map((claim) => jsxs('div', { className: 'hs-swarm-activity-item', children: [
+          jsx('span', { className: 'hs-swarm-activity-time', children: formatClock((Number(claim.created_at) || 0) * 1000) }, 't'),
+          jsx('span', { className: eventKindClass(claim.kind), children: eventActivityText(claim) }, 't')
+        ] }, `worked-${claim.id}`)) }, 'worked')
+        : null
+    ]
+  }
+  if (clickable) {
+    rowProps.role = 'button'
+    rowProps.tabIndex = 0
+    rowProps.title = 'Open conversation'
+    rowProps.onClick = () => props.onOpen()
+    rowProps.onKeyDown = (e) => {
+      if (!e) return
+      if (e.key === 'Enter' || e.key === ' ') {
+        if (typeof e.preventDefault === 'function') e.preventDefault()
+        props.onOpen()
+      }
+    }
+  }
+  return jsxs('div', rowProps, `member-${row.name}`)
 }
 
 function MembersTab(props) {
   const [briefExpanded, setBriefExpanded] = useState({})
+  const [workedExpanded, setWorkedExpanded] = useState({})
   const view = props.view
   const toggleBrief = (name) => setBriefExpanded((prev) => ({ ...prev, [name]: !prev[name] }))
+  const toggleWorked = (name) => setWorkedExpanded((prev) => ({ ...prev, [name]: !prev[name] }))
+  const events = Array.isArray(props.events) ? props.events : []
+  const rowProps = (row) => {
+    const worked = typeof props.onOpen === 'function' ? eventsForMember(events, row.name) : []
+    const out = { row, briefExpanded: briefExpanded[row.name], onToggleBrief: () => toggleBrief(row.name), onOpen: () => { if (props.onOpen) props.onOpen(row) } }
+    if (worked.length) {
+      out.workedCount = worked.length
+      out.workedEvents = worked
+      out.workedOpen = Boolean(workedExpanded[row.name])
+      out.onToggleWorked = () => toggleWorked(row.name)
+    }
+    return out
+  }
   const sections = []
   if (view.coordinator) {
     sections.push(jsxs('div', { children: [
       jsx('div', { className: 'text-(--ui-text-tertiary)', children: 'Coordinator' }, 'title'),
-      jsx(MemberRowView, { row: view.coordinator, briefExpanded: briefExpanded.coordinator, onToggleBrief: () => toggleBrief('coordinator') }, 'coordinator')
+      jsx(MemberRowView, rowProps(view.coordinator), 'coordinator')
     ] }, 'group-coordinator'))
   }
   const groupDefs = [['active', 'Active'], ['standingBy', 'Standing by'], ['retired', 'Retired']]
@@ -2032,7 +2265,7 @@ function MembersTab(props) {
     if (!rows.length) continue
     sections.push(jsxs('div', { children: [
       jsx('div', { className: 'text-(--ui-text-tertiary)', children: `${label} (${rows.length})` }, 'title'),
-      ...rows.map((row) => jsx(MemberRowView, { row, briefExpanded: briefExpanded[row.name], onToggleBrief: () => toggleBrief(row.name) }, row.name))
+      ...rows.map((row) => jsx(MemberRowView, rowProps(row), row.name))
     ] }, `group-${key}`))
   }
   return jsxs('div', { className: 'flex flex-col gap-2', children: [
@@ -2075,11 +2308,19 @@ export function GraphSVG(props) {
     else if (kind === 'unborn' || kind === 'group') glyph = jsx('circle', { cx: 0, cy: 0, r: 8, className: 'hs-swarm-graph-node-unborn' }, 'g')
     else glyph = jsx('circle', { cx: 0, cy: 0, r: 8, className: `hs-swarm-graph-node hs-gstate-${node.state || 'unknown'}` }, 'g')
     const title = kind === 'unborn' ? `@${node.name} — not spawned yet` : `${node.name}${node.state ? ` · ${node.state}` : ''}`
-    children.push(jsxs('g', { className: 'hs-swarm-graph-gnode', style: { transform: `translate(${node.x}px, ${node.y}px)` }, children: [
+    // UXD-7: graph nodes are destinations — clicking filters the Board.
+    const gnodeProps = { className: 'hs-swarm-graph-gnode', style: { transform: `translate(${node.x}px, ${node.y}px)` }, children: [
       glyph,
       jsx('text', { x: 0, y: 20, 'text-anchor': 'middle', className: 'hs-swarm-label', children: shortName(node.name, 11) }, 'l'),
       jsx('title', { children: title }, 't')
-    ] }, `gnode-${node.name}`))
+    ] }
+    if (typeof props.onSelectNode === 'function') {
+      gnodeProps.role = 'button'
+      gnodeProps.tabIndex = 0
+      gnodeProps.onClick = (e) => { if (e && e.stopPropagation) e.stopPropagation(); props.onSelectNode(node.name) }
+      gnodeProps.onKeyDown = (e) => { if (e && (e.key === 'Enter' || e.key === ' ')) { if (typeof e.preventDefault === 'function') e.preventDefault(); props.onSelectNode(node.name) } }
+    }
+    children.push(jsxs('g', gnodeProps, `gnode-${node.name}`))
   }
   const svgProps = { viewBox: geo ? geo.viewBox : `0 0 ${STAGE_W} ${STAGE_H}`, className: 'hs-swarm-graph-svg', role: 'img', 'aria-label': 'Swarm mention graph', children }
   if (geo) svgProps.style = { height: `${geo.height}px` }
@@ -2146,9 +2387,9 @@ export function GraphTab(props) {
   return jsxs('div', { className: 'hs-swarm-graph flex flex-col gap-2', children: [
     jsxs('div', { className: 'hs-swarm-fixed flex gap-1 items-center flex-wrap', children: [
       transportButton('replay-start', TRANSPORT_GLYPHS.start, TRANSPORT_ASCII.start, 'Restart (|<)', () => setReplay((r) => ({ ...r, mode: 'replay', cursor: 0, playing: false }))),
-      transportButton('replay-back', TRANSPORT_GLYPHS.back, TRANSPORT_ASCII.back, 'Step back (<)', () => setReplay((r) => ({ ...r, mode: 'replay', cursor: stepReplayCursor(r.cursor, -1, total), playing: false }))),
-      transportButton('replay-play', props.replay.playing ? TRANSPORT_GLYPHS.pause : TRANSPORT_GLYPHS.play, props.replay.playing ? TRANSPORT_ASCII.pause : TRANSPORT_ASCII.play, props.reducedMotion ? 'auto-play disabled under reduced motion' : (props.replay.playing ? 'Pause (||)' : 'Play (>)'), () => setReplay((r) => ({ ...r, mode: 'replay', playing: !r.playing })), props.reducedMotion || !props.swarmActive),
-      transportButton('replay-forward', TRANSPORT_GLYPHS.forward, TRANSPORT_ASCII.forward, 'Step forward (>>)', () => setReplay((r) => ({ ...r, mode: 'replay', cursor: stepReplayCursor(r.cursor, 1, total), playing: false }))),
+      transportButton('replay-back', TRANSPORT_GLYPHS.back, TRANSPORT_ASCII.back, 'Step back (<)', () => setReplay((r) => ({ ...r, mode: 'replay', cursor: stepReplayCursor(r.mode === 'live' ? total : r.cursor, -1, total), playing: false }))),
+      transportButton('replay-play', props.replay.playing ? TRANSPORT_GLYPHS.pause : TRANSPORT_GLYPHS.play, props.replay.playing ? TRANSPORT_ASCII.pause : TRANSPORT_ASCII.play, props.reducedMotion ? 'auto-play disabled under reduced motion' : (props.replay.playing ? 'Pause (||)' : 'Play (>)'), () => setReplay((r) => ({ ...r, mode: 'replay', playing: !r.playing })), props.reducedMotion),
+      transportButton('replay-forward', TRANSPORT_GLYPHS.forward, TRANSPORT_ASCII.forward, 'Step forward (>>)', () => setReplay((r) => ({ ...r, mode: 'replay', cursor: stepReplayCursor(r.mode === 'live' ? total : r.cursor, 1, total), playing: false }))),
       transportButton('replay-end', TRANSPORT_GLYPHS.end, TRANSPORT_ASCII.end, 'Jump to end (>|)', () => setReplay((r) => ({ ...r, mode: 'replay', cursor: total, playing: false }))),
       jsx('button', { className: `hs-swarm-btn${view.mode === 'live' ? ' hs-swarm-btn-on' : ''}`, onClick: () => setReplay((r) => ({ ...r, mode: 'live', playing: false })), children: 'Live' }, 'replay-live'),
       jsxs('select', { className: 'hs-swarm-select', value: String(props.replay.speed || 1), title: 'replay speed', onChange: (e) => setReplay((r) => ({ ...r, speed: Number(e.target.value) || 1 })), children: REPLAY_SPEEDS.map((s) => jsx('option', { value: String(s), children: `${s}×` }, `speed-${s}`)) }, 'replay-speed'),
@@ -2162,10 +2403,10 @@ export function GraphTab(props) {
       jsx('button', { className: `hs-swarm-btn${props.hideInactive ? ' hs-swarm-btn-on' : ''}`, onClick: props.onToggleHideInactive, children: 'Hide inactive' }, 'toggle-hide-inactive'),
       jsx('button', { className: `hs-swarm-btn${props.expandAll ? ' hs-swarm-btn-on' : ''}`, onClick: props.onToggleExpandAll, children: 'Expand @all' }, 'toggle-expand-all')
     ] }, 'graph-toggles'),
-    jsx('div', { className: 'hs-swarm-graph-stage', children: jsx(GraphSVG, { model, playing: view.mode === 'replay' && Boolean(props.replay.playing), reducedMotion: props.reducedMotion, animationEnabled: props.animationEnabled, geometry: graphGeo }, 'graph-svg') }, 'graph-stage'),
+    jsx('div', { className: 'hs-swarm-graph-stage', children: jsx(GraphSVG, { model, playing: view.mode === 'replay' && Boolean(props.replay.playing), reducedMotion: props.reducedMotion, animationEnabled: props.animationEnabled, geometry: graphGeo, onSelectNode: props.onSelectNode }, 'graph-svg') }, 'graph-stage'),
     view.currentPost ? jsxs('div', { className: 'hs-swarm-replay-post', children: [
       jsx('div', { className: 'hs-swarm-post-meta', children: `@${view.currentPost.author} · #${currentSeq}` }, 'replay-meta'),
-      jsx(PostBody, { text: view.currentPost.text, expanded: Boolean(previewExpanded[currentSeq]), onToggle: () => setPreviewExpanded((prev) => ({ ...prev, [currentSeq]: !prev[currentSeq] })) }, 'replay-body')
+      jsx(PostBody, { text: view.currentPost.text, expanded: Boolean(previewExpanded[currentSeq]), onToggle: () => setPreviewExpanded((prev) => ({ ...prev, [currentSeq]: !prev[currentSeq] })), onMention: props.onFilterMember, onRef: props.onFilterRef }, 'replay-body')
     ] }, 'replay-post') : null
   ] }, 'graph-tab')
 }
@@ -2196,6 +2437,14 @@ function SwarmPane() {
   // would never re-render to show the recency decay. This lightweight clock advances
   // `now` (and re-renders) while the live graph is active; cleared on idle/stop/reduced.
   const [graphNow, setGraphNow] = useState(0)
+  // UXD-5: selected swarm id; UXD-1: durable activity rows + accumulation buffer;
+  // UXD-7: post-ref filter (clickable #seq chips).
+  const [swarmChoice, setSwarmChoice] = useState('')
+  const [swarmRef] = useState({ current: '' })
+  const [loaderRef] = useState({ current: null })
+  const [activityRows, setActivityRows] = useState([])
+  const [activityMeta] = useState({ swarmId: null, byId: new Map() })
+  const [postRef, setPostRef] = useState(0)
 
   const paneWin = typeof window !== 'undefined' ? window : null
   const posts = data && Array.isArray(data.posts) ? data.posts : []
@@ -2223,14 +2472,51 @@ function SwarmPane() {
       try {
         const prev = dataRef.current
         const since = prev && prev.swarm ? newestSeq(prev.posts) : 0
-        const path = since > 0 ? `/board?since=${since}&limit=${BOARD_WINDOW_LIMIT}` : `/board?limit=${BOARD_WINDOW_LIMIT}`
+        const params = [`limit=${BOARD_WINDOW_LIMIT}`]
+        if (since > 0) params.push(`since=${since}`)
+        if (swarmRef.current) params.push(`swarm=${encodeURIComponent(swarmRef.current)}`)
+        const path = `/board?${params.join('&')}`
         const answer = await restClient(path)
         if (!alive) return
+        // UXD-5: on first paint with no explicit choice, default to the newest
+        // RUNNING swarm when one exists (else the newest swarm). Re-fetch once
+        // with ?swarm=<id> when the backend's default pick differs.
+        if (!swarmRef.current && answer && Array.isArray(answer.swarms) && answer.swarms.length) {
+          const preferred = pickDefaultSwarm(answer.swarms)
+          if (preferred && answer.swarm && String(preferred.id) !== String(answer.swarm.id)) {
+            swarmRef.current = String(preferred.id)
+            dataRef.current = null
+            return load()
+          }
+          if (answer.swarm && answer.swarm.id) swarmRef.current = String(answer.swarm.id)
+        }
         const sameSwarm = prev && prev.swarm && answer && answer.swarm && String(prev.swarm.id) === String(answer.swarm.id)
         const merged = sameSwarm && since > 0
           ? { ...answer, posts: mergeBoardPosts(prev.posts, answer.posts, BOARD_WINDOW_LIMIT) }
           : answer
         dataRef.current = merged
+        // UXD-1: accumulate raw board events (monotonic id) into a durable
+        // buffer; text rows are independent of the animation TTL / animator.
+        if (merged && merged.swarm && merged.swarm.id) {
+          const sid = String(merged.swarm.id)
+          if (swarmRef.current !== sid) swarmRef.current = sid
+          setSwarmChoice(sid)
+        }
+        if (merged && Array.isArray(merged.events)) {
+          const sid = merged && merged.swarm && merged.swarm.id ? String(merged.swarm.id) : ''
+          if (activityMeta.swarmId !== sid) {
+            activityMeta.swarmId = sid
+            activityMeta.byId.clear()
+          }
+          for (const ev of merged.events) {
+            if (ev && ev.id !== undefined && ev.id !== null) activityMeta.byId.set(Number(ev.id) || 0, ev)
+          }
+          if (activityMeta.byId.size > ACTIVITY_BUFFER_CAP) {
+            const ids = Array.from(activityMeta.byId.keys()).sort((a, b) => a - b)
+            while (ids.length > ACTIVITY_BUFFER_CAP) activityMeta.byId.delete(ids.shift())
+          }
+          setActivityRows(buildDurableActivity(Array.from(activityMeta.byId.values()), ACTIVITY_BUFFER_CAP))
+        }
         const mergedSeq = newestSeq(merged.posts)
         if (activityClock.lastAt === 0 || mergedSeq > activityClock.lastSeq) {
           activityClock.lastAt = Date.now()
@@ -2248,10 +2534,12 @@ function SwarmPane() {
         }
       }
     }
+    loaderRef.current = load
     load()
     const timer = win && typeof win.setInterval === 'function' ? win.setInterval(load, POLL_MS) : null
     return () => {
       alive = false
+      loaderRef.current = null
       if (timer !== null && win && typeof win.clearInterval === 'function') win.clearInterval(timer)
       stopMotionWatch()
       animator.dispose()
@@ -2281,7 +2569,9 @@ function SwarmPane() {
   useEffect(() => {
     if (tab !== 'graph') return undefined
     if (replay.mode !== 'replay' || !replay.playing) return undefined
-    if (reducedMotion || !swarmActive) return undefined
+    // UXD-3: replay playback is gated ONLY by prefers-reduced-motion (a stopped
+    // swarm is replayable). The animator's idle rule is independent and stays.
+    if (reducedMotion) return undefined
     if (replay.cursor >= graphTotal) return undefined
     const win = typeof window !== 'undefined' ? window : null
     if (!win || typeof win.setTimeout !== 'function') return undefined
@@ -2293,7 +2583,7 @@ function SwarmPane() {
       })
     }, delay)
     return () => { if (win && typeof win.clearTimeout === 'function') win.clearTimeout(id) }
-  }, [tab, replay.mode, replay.playing, replay.cursor, replay.speed, replay.pacing, graphTotal, reducedMotion, swarmActive, newest])
+  }, [tab, replay.mode, replay.playing, replay.cursor, replay.speed, replay.pacing, graphTotal, reducedMotion, newest])
 
   if (loading && !data) {
     return jsxs('div', { className: 'flex h-full flex-col gap-2 overflow-auto p-3 text-sm', children: [
@@ -2321,18 +2611,70 @@ function SwarmPane() {
       pendingByTarget[key] = (pendingByTarget[key] || 0) + 1
     }
   }
-  const boardView = deriveBoardView(posts, { search: boardSearch, member: memberFilter, follow, lastViewedSeq })
-  const membersView = deriveMembersView(roster, posts, { search: memberSearch })
-  const activity = buildActivityFeed(anim)
+  const boardView = deriveBoardView(posts, { search: boardSearch, member: memberFilter, follow, lastViewedSeq, postSeq: postRef })
+  const membersView = deriveMembersView(roster, posts, { search: memberSearch, swarmStatus: data.swarm && data.swarm.status })
+  // UXD-1: durable text rows from board.events when the backend provides them;
+  // otherwise fall back to the transient cue feed (old backend parity).
+  const activity = Array.isArray(data.events) ? activityRows : buildActivityFeed(anim)
   const visibleActivity = activityExpanded ? activity : activity.slice(0, ACTIVITY_CAP)
   const toggleExpand = (seq) => setExpandedPosts((prev) => ({ ...prev, [seq]: !prev[seq] }))
   const liveCount = (anim.nodes || []).filter((node) => node.state === 'active').length
   const waitingCount = (anim.nodes || []).filter((node) => node.state === 'waiting').length
   const motionLabel = anim.reducedMotion ? 'reduced motion' : (anim.animationEnabled ? 'live' : 'idle')
 
+  // UXD-5: swarm picker selection — reset per-swarm view state and refetch.
+  const selectSwarm = (id) => {
+    const next = String(id || '')
+    if (!next) return
+    if (data && data.swarm && String(data.swarm.id) === next) return
+    swarmRef.current = next
+    dataRef.current = null
+    activityMeta.swarmId = null
+    activityMeta.byId.clear()
+    setActivityRows([])
+    setSwarmChoice(next)
+    setLastViewedSeq(0)
+    setPostRef(0)
+    setMemberFilter('')
+    setReplay((r) => ({ ...r, mode: 'live', cursor: 0, playing: false }))
+    setError('')
+    if (loaderRef.current) loaderRef.current()
+  }
+
+  // UXD-7 / P12: clickable cross-links.
+  // Member row -> host.openSession(child_session_id || swarm.session_id, {intent:'tab'})
+  const openSessionFor = (row) => {
+    const fallback = data && data.swarm && data.swarm.session_id ? String(data.swarm.session_id) : ''
+    const id = row && row.child_session_id ? String(row.child_session_id) : fallback
+    if (!id) return
+    try {
+      if (host && typeof host.openSession === 'function') host.openSession(id, { intent: 'tab' })
+    } catch (err) { /* bare host stubs / missing desktop surface: ignore */ }
+  }
+  // Mention chip / graph node -> Board member filter + clearable chip
+  const openBoardMember = (name) => {
+    const m = stripAt(name)
+    if (!m) return
+    setMemberFilter(m)
+    setPostRef(0)
+    setTab('board')
+  }
+  // #seq chip -> Board post filter + clearable chip
+  const openBoardRef = (seq) => {
+    const n = Number(seq) || 0
+    if (!n) return
+    setPostRef(n)
+    setMemberFilter('')
+    setTab('board')
+  }
+  const clearBoardFilters = () => {
+    setMemberFilter('')
+    setPostRef(0)
+  }
+
   let tabContent
   if (tab === 'members') {
-    tabContent = jsx(MembersTab, { view: membersView, search: memberSearch, onSearch: setMemberSearch }, 'members')
+    tabContent = jsx(MembersTab, { view: membersView, search: memberSearch, onSearch: setMemberSearch, events: data.events, onOpen: openSessionFor }, 'members')
   } else if (tab === 'graph') {
     tabContent = jsx(GraphTab, {
       posts,
@@ -2351,7 +2693,10 @@ function SwarmPane() {
       mentionTargets: data.mention_targets,
       reservedNames: data.reserved_names,
       now: graphNow || Date.now(),
-      recencyAt: activityClock.lastAt
+      recencyAt: activityClock.lastAt,
+      onSelectNode: openBoardMember,
+      onFilterMember: openBoardMember,
+      onFilterRef: openBoardRef
     }, 'graph')
   } else {
     tabContent = jsx(BoardTab, {
@@ -2361,13 +2706,22 @@ function SwarmPane() {
       search: boardSearch,
       onSearch: setBoardSearch,
       member: memberFilter,
-      onMember: setMemberFilter,
+      onMember: (value) => { setMemberFilter(value); if (value) setPostRef(0) },
+      postSeq: postRef,
+      onFilterMember: openBoardMember,
+      onFilterRef: openBoardRef,
+      onClearFilters: clearBoardFilters,
       onMarkRead: (seq) => setLastViewedSeq((v) => Math.max(v, Number(seq) || 0)),
       expandedPosts,
       onToggleExpand: toggleExpand,
       feedScroll
     }, 'board')
   }
+
+  const swarmList = swarmOptionList(data.swarms, data.swarm)
+  const headerTask = String((data.swarm && data.swarm.task) || '')
+  const headerStatus = String((data.swarm && data.swarm.status) || 'unknown')
+  const headerSwarmId = String(data.swarm.id)
 
   const activityItems = visibleActivity.map((item) => jsxs('div', { className: `hs-swarm-activity-item ${item.kindClass}`, children: [
     jsx('span', { className: 'hs-swarm-activity-time', children: formatClock(item.time) }, 'time'),
@@ -2377,14 +2731,24 @@ function SwarmPane() {
   return jsxs('div', { className: `flex h-full flex-col gap-2 overflow-auto p-3 text-sm${glyphsOk ? '' : ' hs-glyphs-missing'}`, children: [
     jsx('style', { children: SWARM_TABS_CSS }, 'hs-swarm-tabs-css'),
     jsxs('div', { className: 'hs-swarm-fixed', children: [
-      jsx('div', { className: 'font-medium', children: `Swarm ${data.swarm.id} [${data.swarm.status}]` }, 'title'),
-      jsx('div', { className: 'text-(--ui-text-tertiary)', children: data.swarm.task }, 'task')
+      jsxs('div', { className: 'flex items-center gap-1', children: [
+        jsx('select', {
+          className: 'hs-swarm-select hs-swarm-swarm-picker',
+          title: 'Switch swarm',
+          'aria-label': 'Swarm',
+          value: swarmChoice || headerSwarmId,
+          onChange: (e) => selectSwarm(e.target.value),
+          children: swarmList.map((s) => jsx('option', { value: String(s.id), title: String(s.task || ''), children: swarmPickerLabel(s) }, `swarm-${s.id}`))
+        }, 'swarm-picker'),
+        jsx('span', { className: `hs-chip hs-swarm-status-chip hs-swarm-status-${headerStatus}`, children: headerStatus }, 'swarm-status')
+      ] }, 'header-row'),
+      jsx('div', { className: 'hs-swarm-task', title: headerTask, children: headerTask || '(no task)' }, 'task')
     ] }, 'header'),
     jsxs('div', { className: 'hs-swarm-fixed flex items-center justify-between text-(--ui-text-tertiary)', children: [
       jsx('span', { children: `${liveCount} active · ${waitingCount} waiting · ${anim.status || 'idle'}` }, 'summary'),
       jsx('span', { children: motionLabel }, 'motion')
     ] }, 'substatus'),
-    jsx(SwarmStage, { data, anim, pending: pendingByTarget }, 'stage'),
+    jsx(SwarmStage, { data, anim, pending: pendingByTarget, onSelectMember: openBoardMember }, 'stage'),
     jsxs('div', { className: 'hs-swarm-activity hs-swarm-fixed', children: [
       ...activityItems,
       activity.length > ACTIVITY_CAP ? jsx('button', { className: 'hs-clamp-toggle', onClick: () => setActivityExpanded((v) => !v), children: activityExpanded ? '▴ show less' : `+${activity.length - ACTIVITY_CAP} more` }, 'activity-more') : null,

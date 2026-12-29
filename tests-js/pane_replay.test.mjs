@@ -642,23 +642,55 @@ try {
     m.rt.unmount()
   })
 
-  await test('PANE-11 component: reduced motion and stopped swarm disable auto-play (button disabled, no timer)', async () => {
-    for (const scenario of [{ reduced: true }, { status: 'stopped' }]) {
-      const m = await mount(scenario)
-      const g = await openGraph(m)
-      const playBtn = findByKey(g.tree, 'replay-play')
-      assert.equal(playBtn.props.disabled, true, 'play button disabled under reduced motion / stopped swarm')
-      // even if playing is forced on, the guards must refuse to schedule
-      findByKey(m.tree, 'graph').props.onReplay((r) => ({ ...r, mode: 'replay', cursor: 0, playing: true }))
-      m.tree = await renderPane(m.comp, m.rt, m.win)
-      assert.deepEqual(pendingDelays(m.win), [], 'no auto-play timer under reduced motion / stopped swarm')
-      const g2 = renderGraphTab(m.tree)
-      assert.equal(g2.props.animationEnabled, false)
-      assert.ok(!g2.props.flows || g2.props.flows.length === 0 || true)  // flows may exist; motion is off
-      const svg = findByKey(g2.tree, 'graph-svg')
-      assert.ok(!svg.props.model.edges.some((e) => e.flowing), 'no flowing edges while guarded')
-      m.rt.unmount()
-    }
+  await test('PANE-11 component: reduced motion disables auto-play; a stopped swarm is replayable (UXD-3)', async () => {
+    // reduced motion: Play disabled, no timer, no motion
+    const rm = await mount({ reduced: true })
+    const g = await openGraph(rm)
+    assert.equal(findByKey(g.tree, 'replay-play').props.disabled, true, 'play button disabled under reduced motion')
+    findByKey(rm.tree, 'graph').props.onReplay((r) => ({ ...r, mode: 'replay', cursor: 0, playing: true }))
+    rm.tree = await renderPane(rm.comp, rm.rt, rm.win)
+    assert.deepEqual(pendingDelays(rm.win), [], 'no auto-play timer under reduced motion')
+    const g2 = renderGraphTab(rm.tree)
+    assert.equal(g2.props.animationEnabled, false)
+    const svg = findByKey(g2.tree, 'graph-svg')
+    assert.ok(!svg.props.model.edges.some((e) => e.flowing), 'no flowing edges while guarded')
+    rm.rt.unmount()
+
+    // stopped swarm: Play is enabled and auto-play schedules (UXD-3); the
+    // animator's idle rule still keeps live motion at zero (animationEnabled false)
+    const st = await mount({ status: 'stopped' })
+    const sg = await openGraph(st)
+    assert.equal(findByKey(sg.tree, 'replay-play').props.disabled, false, 'stopped swarm is replayable')
+    findByKey(sg.tree, 'replay-play').props.onClick()
+    st.tree = await renderPane(st.comp, st.rt, st.win)
+    assert.equal(replayOf(st.tree).playing, true)
+    assert.deepEqual(pendingDelays(st.win), [700], 'auto-play timer armed on a stopped swarm')
+    const gs = renderGraphTab(st.tree)
+    assert.equal(gs.props.animationEnabled, false, 'idle swarm renders zero live animation')
+    const svgS = findByKey(gs.tree, 'graph-svg')
+    assert.ok(!svgS.props.model.edges.some((e) => e.flowing), 'no flowing edges on a stopped swarm')
+    st.rt.unmount()
+  })
+
+  await test('PANE-11 component: stepping out of Live seeds the cursor at the latest post (UXD-4)', async () => {
+    const m = await mount()
+    let g = await openGraph(m)
+    assert.equal(g.props.replay.mode, 'live')
+    assert.equal(findByKey(g.tree, 'replay-scrubber').props.value, 5)
+    findByKey(g.tree, 'replay-back').props.onClick()
+    m.tree = await renderPane(m.comp, m.rt, m.win)
+    assert.equal(replayOf(m.tree).mode, 'replay')
+    assert.equal(replayOf(m.tree).cursor, 4)   // total - 1, not 0
+    assert.equal(replayOf(m.tree).playing, false)
+    // forward step from Live seeds at total (stays at the end, not post 1)
+    findByKey(m.tree, 'graph').props.onReplay((r) => ({ ...r, mode: 'live', cursor: 0, playing: false }))
+    m.tree = await renderPane(m.comp, m.rt, m.win)
+    g = renderGraphTab(m.tree)
+    findByKey(g.tree, 'replay-forward').props.onClick()
+    m.tree = await renderPane(m.comp, m.rt, m.win)
+    assert.equal(replayOf(m.tree).mode, 'replay')
+    assert.equal(replayOf(m.tree).cursor, 5)
+    m.rt.unmount()
   })
 
   await test('PANE-11 component: scrubber seeks/clamps/pauses; status and metadata lines are honest', async () => {

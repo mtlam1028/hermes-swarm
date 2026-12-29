@@ -6,6 +6,51 @@ entry summarizes the pane/backend upgrade audited in
 `SPEC.md` (PANE-1..13 + BACKEND-1..4) and `VERIFY.md` (independent
 verification, final **PASS**).
 
+## Unreleased — wave-2 pane usability (Antigravity UX audit)
+
+Applied the verified wave-1 findings (`docs/ux/pane-ux-audit.md`,
+`docs/ux/antigravity-study.md`, `docs/ux/feasibility.md`) to the opt-in Desktop
+pane only (`desktop/plugin.js`). Read-only backend, public SDK imports
+(`@hermes/plugin-sdk`, `react`, `react/jsx-runtime`), no JSX on disk, no DOM
+patching, no eval; reduced-motion gate and timer/observer teardown preserved.
+
+- **UXD-1 (Critical) — durable activity strip.** The activity text is seeded
+  from `/board` `events` on first paint (non-empty at load) and accumulated
+  client-side by monotonic event id (60-row buffer), newest-first, independent
+  of the animation TTL. Only motion cues (rings/packets) still expire; the
+  8-row cap keeps a `+N more` expander in a scrollable strip. One row per
+  event id, so wake/steer/stop/dispatch (which emit ring+packet cues) print
+  once. Common machine kinds (`child:stopped`, `relay:action_issued`,
+  `hop_cap_escalated`, `monitor:nudge`, `seam:*`, `guard:*`, `swarm:*`) get
+  plain-language phrases.
+- **UXD-5 / P3 — swarm switcher.** Header picker over the `swarms[]` already
+  returned by `/board` (short id · status — task), plus a status chip and a
+  one-line task label; polls send `?swarm=<id>`, switching resets per-swarm
+  cursors/filters and refetches. Defaults to the newest RUNNING swarm when
+  one exists, else the newest swarm.
+- **UXD-7 / P10+P12+P6 — clickable cross-links.** Member rows (and the
+  coordinator row) are keyboard-reachable buttons that call
+  `host.openSession(row.child_session_id || swarm.session_id, { intent: 'tab' })`
+  with a graceful fallback while `/board` does not yet expose per-member ids.
+  `@name` and `#seq` chips (post body, author, recipients), graph nodes and
+  stage nodes filter the Board: a member filter or `#seq` post filter with a
+  clearable chip row; empty-filter copy distinguishes no-post vs no-match.
+- **UXD-9 — Members correctness.** `avoid` (`must not touch`) is rendered as a
+  chip with a full-text tooltip; every row carries a text state label
+  (`working` / `standing by` / `stopped` / `killed` / `blocked`), never colour
+  alone; the coordinator row's state follows `swarm.status` instead of a
+  hard-coded `active`; member head wraps at 320px.
+- **UXD-3 / UXD-4 — replay for stopped swarms + cursor seed.** Play/auto-play
+  is gated only by `prefers-reduced-motion` (a stopped/completed swarm is
+  replayable; the animator's idle rule still renders zero live motion). Step
+  back/forward from Live seeds the cursor at the latest post index (`total − 1`
+  / `total`), not 0. `tests-js/pane_replay.test.mjs` updated accordingly.
+- **P4 (optional) — Worked for · N steps.** Collapsible per-member event trail
+  on Members rows (`eventsForMember`), oldest-first with clock times.
+- **Tests.** New `tests-js/pane_ux.test.mjs` (14 tests) covers the durable
+  activity, switcher/default selection, `host.openSession` cross-links, filter
+  chips / graph nodes, Members metadata + coordinator state, and the P4 trail.
+
 ## 0.4.0 — 2026-12-29
 
 Live agent-interaction animation upgrade for the optional Desktop pane, plus

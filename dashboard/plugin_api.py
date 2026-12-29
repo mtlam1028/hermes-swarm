@@ -184,6 +184,31 @@ def _rows(con: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> li
         return []
 
 
+_ROSTER_OPTIONAL_COLUMNS = ("child_session_id", "subagent_id", "worktree_path")
+
+
+def _roster_sql(con: sqlite3.Connection) -> str:
+    """Roster SELECT with the optional id columns selected additively.
+
+    ``child_session_id``/``subagent_id``/``worktree_path`` exist in the live
+    schema (board.py:93-97) but not in legacy/hand-built DBs; missing columns
+    are projected as ``NULL`` (null-safe, no schema migration or write), while
+    present columns are returned as-is (SQLite NULL -> None).
+    """
+    present = {row.get("name") for row in _rows(con, "PRAGMA table_info(members)")}
+    extra = "".join(
+        f", {col}" if col in present else f", NULL AS {col}"
+        for col in _ROSTER_OPTIONAL_COLUMNS
+    )
+    return (
+        "SELECT name, role, state, grp, model_pin, worktree_mode, branch, hop_depth,"
+        " COALESCE(brief, '') AS brief, COALESCE(owns, '') AS owns,"
+        " COALESCE(avoid, '') AS avoid, COALESCE(done_when, '') AS done_when"
+        + extra
+        + " FROM members WHERE swarm_id=? ORDER BY id"
+    )
+
+
 def _announced_from_events(con: sqlite3.Connection, swarm_id: str) -> set[str]:
     """Names the plugin itself dispatched/woke (authoritative announcements).
 
@@ -322,14 +347,7 @@ def _board_impl(services: Any, swarm: str = "", since: int = 0, limit: int = 50,
                 post["mentions"] = json.loads(post.get("mentions") or "[]")
             except ValueError:
                 post["mentions"] = []
-        roster = _rows(
-            con,
-            "SELECT name, role, state, grp, model_pin, worktree_mode, branch, hop_depth,"
-            " COALESCE(brief, '') AS brief, COALESCE(owns, '') AS owns,"
-            " COALESCE(avoid, '') AS avoid, COALESCE(done_when, '') AS done_when"
-            " FROM members WHERE swarm_id=? ORDER BY id",
-            (chosen,),
-        )
+        roster = _rows(con, _roster_sql(con), (chosen,))
         pending = _rows(con, "SELECT COUNT(*) AS n FROM deliveries WHERE swarm_id=?", (chosen,))
         # Lifecycle events (mirrors Board.events(), board.py:648-654): newest
         # first, bounded; monotonic ids let the pane cursor across polls.

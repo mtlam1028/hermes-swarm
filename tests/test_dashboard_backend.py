@@ -330,6 +330,83 @@ class RosterBriefTests(_BackendTest):
             self.assertEqual(row[field], "")
 
 
+class RosterIdSeamTests(_BackendTest):
+    """S1: child_session_id / subagent_id / worktree_path exposed additively."""
+
+    _ID_FIELDS = ("child_session_id", "subagent_id", "worktree_path")
+
+    def _handbuilt_db(self, root: Path, *, with_columns: bool) -> None:
+        data_dir = root / "plugin-data" / "hermes-swarm"
+        data_dir.mkdir(parents=True)
+        con = sqlite3.connect(data_dir / "swarm.db")
+        try:
+            extra_defs = (
+                ", child_session_id TEXT, subagent_id TEXT, worktree_path TEXT"
+                if with_columns else ""
+            )
+            con.executescript(
+                "CREATE TABLE swarms (id TEXT PRIMARY KEY, conv_key TEXT DEFAULT '',"
+                " session_id TEXT DEFAULT '', session_key TEXT DEFAULT '', task TEXT,"
+                " status TEXT DEFAULT 'running', cwd TEXT DEFAULT '',"
+                " created_at REAL, updated_at REAL);"
+                "CREATE TABLE members (id INTEGER PRIMARY KEY AUTOINCREMENT, swarm_id TEXT,"
+                " name TEXT, role TEXT DEFAULT 'worker', grp TEXT DEFAULT '',"
+                " state TEXT DEFAULT 'active', brief TEXT, owns TEXT, avoid TEXT,"
+                " done_when TEXT, model_pin TEXT DEFAULT '', worktree_mode TEXT DEFAULT 'share',"
+                " branch TEXT DEFAULT '', hop_depth INTEGER DEFAULT 0" + extra_defs + ");"
+                "CREATE TABLE posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, swarm_id TEXT,"
+                " author TEXT, text TEXT, mentions TEXT DEFAULT '[]', hop_depth INTEGER DEFAULT 0,"
+                " created_at REAL);"
+                "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, swarm_id TEXT,"
+                " member TEXT DEFAULT '', kind TEXT, detail TEXT DEFAULT '', created_at REAL);"
+                "CREATE TABLE deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, swarm_id TEXT,"
+                " target TEXT, kind TEXT, payload TEXT DEFAULT '', hop_depth INTEGER DEFAULT 0,"
+                " post_seq INTEGER, created_at REAL);"
+                "INSERT INTO swarms (id, task, created_at, updated_at) VALUES ('s', 't', 0, 0);"
+                "INSERT INTO members (swarm_id, name) VALUES ('s', 'w');"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def test_id_fields_present_and_null_when_unset(self):
+        # Missing columns (legacy DB) and present-but-NULL columns both project
+        # as None, mirroring the null-safe roster-brief test style.
+        for with_columns in (False, True):
+            with self.subTest(with_columns=with_columns), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._handbuilt_db(root, with_columns=with_columns)
+                row = _endpoint(root)()["roster"][0]
+                self.assertEqual(
+                    list(row.keys()),
+                    ["name", "role", "state", "grp", "model_pin", "worktree_mode", "branch",
+                     "hop_depth", "brief", "owns", "avoid", "done_when",
+                     "child_session_id", "subagent_id", "worktree_path"],
+                )
+                for field in self._ID_FIELDS:
+                    self.assertIsNone(row[field])
+
+    def test_id_fields_roundtrip(self):
+        self._add_worker("w")
+        self.board.bind_child(self.swarm_id, "w", subagent_id="sa-1",
+                              child_session_id="child-sess-1")
+        self.board.set_worktree(self.swarm_id, "w", path="/tmp/wt/w", branch="b1",
+                                mode="branch")
+        row = self.endpoint()["roster"][0]
+        self.assertEqual(row["child_session_id"], "child-sess-1")
+        self.assertEqual(row["subagent_id"], "sa-1")
+        self.assertEqual(row["worktree_path"], "/tmp/wt/w")
+        # Unset rows in the live schema keep the empty-string defaults.
+        self._add_worker("w2")
+        row2 = self.endpoint()["roster"][1]
+        for field in self._ID_FIELDS:
+            self.assertIn(field, row2)
+            self.assertIsInstance(row2[field], str)
+
+    def test_id_fields_absent_in_empty_board_shape(self):
+        self.assertEqual(self.endpoint()["roster"], [])
+
+
 class MentionTargetTests(_BackendTest):
     """BACKEND-2: reserved_names + per-mention target_kind classification."""
 
