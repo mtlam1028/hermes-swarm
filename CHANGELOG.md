@@ -6,6 +6,39 @@ entry summarizes the pane/backend upgrade audited in
 `SPEC.md` (PANE-1..13 + BACKEND-1..4) and `VERIFY.md` (independent
 verification, final **PASS**).
 
+## 0.5.1 — 2026-12-30
+
+PR review follow-up (#178916): truthful land abort/cleanup reporting and a
+co-installation note. No new tools, hooks, config keys or schema changes.
+
+- **F1 — conflict-abort truthfulness.** `worktree.land_commands` checks the
+  `git merge --abort` exit status: `LAND_OK` / `LAND_CONFLICT` (exit 1) /
+  `LAND_ABORT_FAILED` (exit 3). A merge conflict is reported as aborted only
+  when the abort is verified to succeed. When abort recovery fails, `land`
+  returns outcome `error` stage `abort_failed` and records event
+  `land:abort_failed`; it never claims `conflict_aborted`, preserves the
+  worktree, binding and worker edits, and returns retryable info (`MERGE_HEAD`
+  may remain — re-run `git merge --abort` before retry).
+- **F2 — retryable cleanup.** A post-merge cleanup failure returns outcome
+  `landed_cleanup_failed` (event `land:cleanup_failed`) and retains the
+  worktree binding instead of claiming `landed`; the retry is idempotent (the
+  binding is cleared only when all removals succeed or are already achieved).
+  `kill`/`stop` keep the member retryable and report accurate reason text.
+- **Co-install note.** The catalog plugin `swarm-board` (bwotec/hermes-swarm,
+  catalog key `swarm-board`) declares the same `swarm_admin`, `swarm_post` and
+  `swarm_read` tool names, and Hermes core `tools/registry.py` cannot retain two
+  independent handlers for the same tool name in one scope — do NOT enable both
+  `hermes-swarm` and `swarm-board` in the same profile (the second plugin's
+  same-named handlers are dropped). Disclosed in `plugin.yaml` and the catalog
+  template `known_issues`.
+- **Seam issue.** The cross-profile worker seam (B2) is now referenced as
+  NousResearch/hermes-agent issue **#178579** (replaces the earlier unfiled
+  wording in `plugin.yaml`, the catalog template, `README.md` and
+  `docs/seam-issues.md`).
+- **Docs.** `README.md`, `docs/seam-issues.md`, `plugin.yaml` and the catalog
+  template now state the verified-abort and retryable-cleanup land semantics
+  precisely.
+
 ## 0.5.0 — 2026-12-29
 
 Headless swarm creation surface: `swarm_admin action=create` starts an ACTIVE

@@ -84,8 +84,8 @@ desktop plugin directory — there is no build step.
 | `/swarm board [N]` | Newest N board posts (default `board_page`). |
 | `/swarm add <name> [--model M] [--worktree share\|branch] [--role worker\|verifier] <brief>` | Queues a spawn delivery; injects a coordinator turn to call `swarm_relay`. |
 | `/swarm say <@target> <text>` | Coordinator posts to the board; mentions queue wake/steer deliveries. |
-| `/swarm kill <name\|all>` | Queues a kill (lands branch changes first, aborts on conflict, then permanent tombstone). |
-| `/swarm land <name>` | Queues a merge of that worker's branch into the base branch (aborts on conflict). |
+| `/swarm kill <name\|all>` | Queues a kill (lands branch changes first; a conflict is reported as aborted only when `git merge --abort` succeeds, then permanent tombstone; an abort failure preserves the worktree and member for retry). |
+| `/swarm land <name>` | Queues a merge of that worker's branch into the base branch (conflict aborts only when `git merge --abort` is verified; abort failure preserves the worktree/edits and returns retryable `abort_failed`; cleanup failure returns `landed_cleanup_failed` and keeps the binding). |
 | `/swarm stop` | Retires live members and stops the swarm (unlanded branch worktrees are reported). |
 
 Tools (called by the coordinator model):
@@ -254,7 +254,17 @@ render-verification caveat.
   `.swarm-worktrees/<swarm>-<name>` on branch `swarm/<swarm>/<name>`; land
   commits the worker's worktree changes, merges `--no-ff`, and runs
   `git merge --abort` on conflict (`LAND_CONFLICT`), reporting the abort rather
-  than clobbering.
+  than clobbering. The abort is reported as `conflict_aborted` only when
+  `git merge --abort` is **verified to succeed** (exit status checked in
+  `land_commands`: `LAND_OK` / `LAND_CONFLICT` exit 1 / `LAND_ABORT_FAILED`
+  exit 3). When abort recovery fails, land returns outcome `error` stage
+  `abort_failed` (event `land:abort_failed`) with the worktree, binding and
+  worker edits preserved and retryable info (`MERGE_HEAD` may remain — re-run
+  `git merge --abort` before retry); it never claims a conflict abort. A
+  post-merge cleanup failure returns `landed_cleanup_failed` (event
+  `land:cleanup_failed`) and **retains** the worktree binding for an idempotent
+  retry instead of claiming `landed`; the binding is cleared only when all
+  removals succeed or are already achieved.
 
 ## Known limitations and disclosures (rule 13 / advisor conditions)
 
@@ -275,10 +285,11 @@ render-verification caveat.
   `delegated_profile_scope` (`agent/subagents/spawn.py:310-365`) without the
   parent's plugin tools, and each profile opens its own profile-local `swarm.db`.
   A cross-profile worker would bind but have no `swarm_post`/`swarm_read` →
-  silent board failure. Per the advisor ruling, B2 is cut, a public seam issue is
-  being filed, and profile pinning is re-scoped as a follow-up needing a
-  cross-profile board-access design + a C5 existence proof. No private-import
-  workaround. Details: [docs/seam-issues.md](docs/seam-issues.md).
+  silent board failure. Per the advisor ruling, B2 is cut, tracked in public seam
+  issue [#178579](https://github.com/NousResearch/hermes-agent/issues/178579),
+  and profile pinning is re-scoped as a follow-up needing a cross-profile
+  board-access design + a C5 existence proof. No private-import workaround.
+  Details: [docs/seam-issues.md](docs/seam-issues.md).
 - **Backend-declares-profile dependency.** A per-task `profile` (future B2) is
   accepted only when the session's delegation backend DECLARES it (the user-layer
   `advanced-delegation` `profile_routes` provider). On a vanilla default backend
@@ -403,6 +414,11 @@ render-verification caveat.
   key `swarm-board`); a future core `/swarm` command (#156407) would collide
   with this plugin's command and in v1.1.1 makes activation raise
   `Cannot register slash command /swarm` (`hermes_cli/plugin_sdk/activation.py`).
+  **Co-installation is unsupported:** `swarm-board` declares the same
+  `swarm_admin`, `swarm_post` and `swarm_read` tool names, and Hermes core
+  `tools/registry.py` cannot retain two independent handlers for the same tool
+  name in one scope — do NOT enable both `hermes-swarm` and `swarm-board` in the
+  same profile (the second plugin's same-named handlers are dropped).
   See [docs/prior-art-swarm-board.md](docs/prior-art-swarm-board.md).
 - **Prior art honesty (C6).** Worker/verifier board, resume-member, stall
   detection, delegate_task runtime, per-member model rewrite and a Desktop pane
@@ -423,8 +439,8 @@ render-verification caveat.
 | Independent `@verifier` per 2–4 workers | Role `verifier`; protocol asks for one per 2–4 workers | Prompt-level, not enforced |
 | Deterministic `@monitor` stall nudge | asyncio watch posts `@monitor` + queues notify + best-effort inject | Implemented; no model calls |
 | Relay hop cap → escalate to coordinator | Mention routing hop cap (`loop_hop_cap`, default 3) | Implemented |
-| `kill` permanent tombstone; remove lands changes first | `killed` never revived; branch workers land before kill/stop | Implemented (land conflict aborts the kill) |
-| Worker worktree `share`/`branch`; `/swarm land` aborts on conflict | Same, via `git worktree` + `merge --abort` | Needs persistent local checkout (C1) |
+| `kill` permanent tombstone; remove lands changes first | `killed` never revived; branch workers land before kill/stop | Implemented (a land conflict aborts the kill only when `git merge --abort` is verified; abort failure keeps the member retryable) |
+| Worker worktree `share`/`branch`; `/swarm land` aborts on conflict | Same, via `git worktree` + `merge --abort` (abort verified; failure preserves worktree + edits with retryable `abort_failed`; cleanup failure retains the binding as `landed_cleanup_failed`) | Needs persistent local checkout (C1) |
 | Product-internal spawn/steer/stop | Hand-off to native `delegate_task` until #177386 lands | Public-SDK seam gap, disclosed |
 | (no kanban equivalent) | Optional `--card` binding + `swarm_admin sync` bounded comments via public `kanban_comment` | Added 0.2.0; best-effort, coordinator-only |
 | Desktop/TUI rendering of the swarm | Opt-in Desktop pane: animated stage + Board / Members / Graph tabs with 0.4.0 live event cues, flow packets, decluttered graph and replay transport; TUI/CLI show the board through `/swarm board` | Pane logic + harness render verified; Electron host not exercised here |

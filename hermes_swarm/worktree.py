@@ -81,9 +81,13 @@ def commit_command(*, path: str, message: str) -> str:
 def land_commands(*, cwd: str, branch: str, base_branch: str) -> list[str]:
     """Merge branch into base_branch; abort cleanly on conflict.
 
-    The merge command prints LAND_OK / LAND_CONFLICT for reporting and exits
-    non-zero on failure so the caller can branch on git's return code instead of
-    inspecting a truncated output prefix.
+    The merge command prints LAND_OK / LAND_CONFLICT / LAND_ABORT_FAILED for
+    reporting and exits non-zero on failure so the caller can branch on git's
+    return code instead of inspecting a truncated output prefix. LAND_OK,
+    LAND_CONFLICT and LAND_ABORT_FAILED are mutually exclusive: a conflict that
+    aborts cleanly prints LAND_CONFLICT and exits 1; a conflict whose recovery
+    ``git merge --abort`` also fails prints LAND_ABORT_FAILED with both return
+    codes and exits 3.
     """
     q = shlex.quote
     return [
@@ -92,7 +96,12 @@ def land_commands(*, cwd: str, branch: str, base_branch: str) -> list[str]:
         (
             f"if git -C {q(cwd)} merge --no-ff --no-edit {q(branch)}; "
             f"then echo LAND_OK; "
-            f"else git -C {q(cwd)} merge --abort; echo LAND_CONFLICT; exit 1; fi"
+            f"else merge_rc=$?; "
+            f"if git -C {q(cwd)} merge --abort; "
+            f"then echo LAND_CONFLICT; exit 1; "
+            f"else abort_rc=$?; "
+            f'echo "LAND_ABORT_FAILED merge_rc=$merge_rc abort_rc=$abort_rc"; '
+            f"exit 3; fi; fi"
         ),
     ]
 
@@ -112,14 +121,46 @@ def remove_worktree_commands(*, cwd: str, path: str, branch: str) -> list[str]:
 
 CONFLICT_RE = re.compile(r"LAND_CONFLICT")
 OK_RE = re.compile(r"LAND_OK")
+ABORT_FAILED_RE = re.compile(r"LAND_ABORT_FAILED")
+ABORT_FAILED_RC_RE = re.compile(
+    r"LAND_ABORT_FAILED(?:\s+merge_rc=(\d+)\s+abort_rc=(\d+))?"
+)
+# Real git messages for an already-gone worktree / branch (idempotent retry).
+CLEANUP_GONE_RE = re.compile(r"is not a working tree|branch '[^']*' not found")
 
 
 def land_succeeded(output: str) -> bool:
-    return bool(OK_RE.search(output or "")) and not CONFLICT_RE.search(output or "")
+    text = output or ""
+    return (
+        bool(OK_RE.search(text))
+        and not CONFLICT_RE.search(text)
+        and not ABORT_FAILED_RE.search(text)
+    )
 
 
 def land_conflicted(output: str) -> bool:
     return bool(CONFLICT_RE.search(output or ""))
+
+
+def land_abort_failed(output: str) -> bool:
+    return bool(ABORT_FAILED_RE.search(output or ""))
+
+
+def abort_exit_codes(output: str) -> tuple[int | None, int | None]:
+    """(merge_rc, abort_rc) parsed from a LAND_ABORT_FAILED marker, else (None, None)."""
+    match = ABORT_FAILED_RC_RE.search(output or "")
+    if match is None:
+        return None, None
+    merge_rc, abort_rc = match.group(1), match.group(2)
+    return (
+        int(merge_rc) if merge_rc is not None else None,
+        int(abort_rc) if abort_rc is not None else None,
+    )
+
+
+def cleanup_already_done(output: str) -> bool:
+    """True only for git's already-gone worktree/branch messages on retry."""
+    return bool(CLEANUP_GONE_RE.search(output or ""))
 
 
 def base_branch_command(cwd: str) -> str:

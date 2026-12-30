@@ -99,8 +99,10 @@ prior-ruling condition **C5** (prove workers actually receive the plugin tools i
 a fresh real profile, else stop + file issue).
 
 **Disposition (advisor §4, binding):** B2 is CUT from 0.2.0. Ship the recovery
-fix + kanban bridge (A+B1); a public cross-profile seam issue is being filed
-(tracked alongside #177386); profile pinning is re-scoped as a follow-up card
+fix + kanban bridge (A+B1); a public cross-profile seam issue is filed as
+NousResearch/hermes-agent issue **#178579**
+(https://github.com/NousResearch/hermes-agent/issues/178579, tracked alongside
+#177386); profile pinning is re-scoped as a follow-up card
 that must first design cross-profile board access and pass a C5 existence proof
 (real multiplexed gateway, fresh real profile, worker posts to the coordinator's
 board and the coordinator reads it). No private-import / monkeypatch workaround

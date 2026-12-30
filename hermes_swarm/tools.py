@@ -658,6 +658,87 @@ def _stop_and_join_member(
     return True, "", ""
 
 
+_JOIN_ONLY_LAND_EVENTS = frozenset({
+    "land:joined",
+    "land:join_unbound",
+    "land:join_timeout",
+    "land:stop_unacknowledged",
+    "land:aborted_worker_running",
+})
+
+
+def _cleanup_pending(board, swarm_id: str, name: str) -> bool:
+    """True iff the most recent terminal ``land:*`` event for this member is a cleanup failure."""
+    for event in board.events(swarm_id, limit=200):
+        kind = str(event.get("kind") or "")
+        if event.get("member") == name and kind.startswith("land:"):
+            if kind in _JOIN_ONLY_LAND_EVENTS:
+                continue
+            return kind == "land:cleanup_failed"
+    return False
+
+
+def _land_abort_failed_result(
+    board,
+    swarm_id: str,
+    name: str,
+    *,
+    branch: str,
+    base: str,
+    path: str,
+    exit_code: int | None,
+    output: str,
+    merge_exit_code: int | None,
+    abort_exit_code: int | None,
+) -> dict:
+    """Error dict for a merge whose recovery ``git merge --abort`` also failed."""
+    board.record_event(
+        swarm_id, "land:abort_failed", member=name,
+        detail=(f"branch {branch} vs {base}: merge_exit_code={merge_exit_code} "
+                f"abort_exit_code={abort_exit_code} exit={exit_code}"),
+    )
+    return {
+        "outcome": "error",
+        "stage": "abort_failed",
+        "detail": (
+            "merge failed AND recovery `git merge --abort` failed; worktree and edits "
+            f"preserved; base branch {base} may be left mid-merge with MERGE_HEAD "
+            "remaining \u2014 run `git merge --abort` before retrying"
+        ),
+        "branch": branch,
+        "base": base,
+        "worktree_path": path,
+        "merge_exit_code": merge_exit_code,
+        "abort_exit_code": abort_exit_code,
+        "exit_code": exit_code,
+        "output": (output or "")[-800:],
+    }
+
+
+def _land_failure_reason(land: dict) -> str:
+    """Failure reason for a non-landed land outcome (kill/stop reporting)."""
+    outcome = str(land.get("outcome") or "")
+    if outcome == "conflict_aborted":
+        return "land conflict, merge aborted"
+    if outcome == "landed_cleanup_failed":
+        return "land merged but cleanup failed (retryable; worktree binding retained)"
+    stage = land.get("stage")
+    if outcome == "error" and stage:
+        return f"land failed ({outcome}:{stage})"
+    return f"land failed ({outcome})"
+
+
+def _retryable_cleanup_fields(land: dict) -> dict:
+    return {
+        "failed_command": land.get("failed_command", ""),
+        "exit_code": land.get("exit_code"),
+        "output": land.get("output", ""),
+        "worktree_path": land.get("worktree_path", ""),
+        "branch": land.get("branch", ""),
+        "base": land.get("base", ""),
+    }
+
+
 def _land_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, member: dict) -> dict:
     board = handle.board
     swarm_id = swarm["id"]
@@ -668,6 +749,10 @@ def _land_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, member: dict) -
     path = member.get("worktree_path") or ""
     branch = member["branch"]
     base = member.get("base_branch") or ""
+    # A previous land merged but failed cleanup: the binding was retained for
+    # retry, so skip commit/merge and go straight to the cleanup loop. Compute
+    # this before stop/join, which records its own land:joined events.
+    retry_cleanup = _cleanup_pending(board, swarm_id, name)
     # Stop and join a running worker before touching its worktree.
     joined, stop_outcome, stop_detail = _stop_and_join_member(ctx, handle, swarm_id, member)
     if not joined:
@@ -687,56 +772,97 @@ def _land_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, member: dict) -
         return {"outcome": "error", "detail": "could not resolve base branch"}
     transcript: list[str] = []
     raw_outputs: list[str] = []
+    if not retry_cleanup:
+        if path:
+            # Commit whatever the worker left in its worktree so the merge carries it.
+            msg = f"swarm: land @{name}"
+            out, code = run_terminal(ctx, worktree.commit_command(path=path, message=msg))
+            text_out = out or ""
+            transcript.append(text_out.strip()[:300])
+            raw_outputs.append(text_out)
+            if not worktree.command_ok(code):
+                # Preserve the worktree and the worker's edits on a failed commit.
+                board.record_event(swarm_id, "land:commit_failed", member=name,
+                                   detail=f"exit={code} {text_out.strip()[-300:]}")
+                return {"outcome": "error", "stage": "commit", "exit_code": code,
+                        "detail": "worker commit failed; worktree and edits preserved",
+                        "output": text_out[-800:]}
+        commands = worktree.land_commands(cwd=cwd, branch=branch, base_branch=base)
+        for index, command in enumerate(commands):
+            out, code = run_terminal(ctx, command)
+            text_out = out or ""
+            transcript.append(text_out.strip()[:400])
+            raw_outputs.append(text_out)
+            if not worktree.command_ok(code):
+                if index == len(commands) - 1:
+                    abort_failed = (
+                        worktree.land_abort_failed(text_out)
+                        or code == 3
+                        or (isinstance(code, int) and not isinstance(code, bool)
+                            and code != 1 and not worktree.land_conflicted(text_out))
+                    )
+                    if abort_failed:
+                        merge_rc, abort_rc = worktree.abort_exit_codes(text_out)
+                        return _land_abort_failed_result(
+                            board, swarm_id, name, branch=branch, base=base, path=path,
+                            exit_code=code, output="\n".join(transcript),
+                            merge_exit_code=merge_rc if merge_rc is not None else code,
+                            abort_exit_code=abort_rc if abort_rc is not None else code,
+                        )
+                    # The merge command aborts cleanly and exits non-zero on conflict;
+                    # a long conflict message is still a failure via the return code.
+                    board.record_event(swarm_id, "land:conflict_aborted", member=name,
+                                       detail=f"branch {branch} vs {base}: merge failed "
+                                              f"(exit={code}), worktree preserved")
+                    return {"outcome": "conflict_aborted",
+                            "detail": "merge conflict: aborted, nothing clobbered",
+                            "exit_code": code, "output": "\n".join(transcript)[-800:]}
+                board.record_event(swarm_id, "land:failed", member=name,
+                                   detail=f"land setup failed (exit={code}): {text_out[-300:]}")
+                return {"outcome": "error", "stage": "merge_setup", "exit_code": code,
+                        "detail": "land command failed; worktree and edits preserved",
+                        "output": "\n".join(transcript)[-800:]}
+        joined_out = "\n".join(transcript)
+        full_output = "\n".join(raw_outputs)
+        if worktree.land_abort_failed(full_output):
+            # Back-compat: a host/wrapper that reports LAND_ABORT_FAILED with exit 0.
+            merge_rc, abort_rc = worktree.abort_exit_codes(full_output)
+            return _land_abort_failed_result(
+                board, swarm_id, name, branch=branch, base=base, path=path,
+                exit_code=None, output=full_output,
+                merge_exit_code=merge_rc, abort_exit_code=abort_rc,
+            )
+        if worktree.land_conflicted(full_output):
+            # Back-compat for hosts/wrappers that report LAND_CONFLICT with exit 0.
+            board.record_event(swarm_id, "land:conflict_aborted", member=name,
+                               detail=f"branch {branch} vs {base}: merge aborted, nothing clobbered")
+            return {"outcome": "conflict_aborted",
+                    "detail": "merge conflict: aborted, nothing clobbered",
+                    "output": joined_out[-800:]}
     if path:
-        # Commit whatever the worker left in its worktree so the merge carries it.
-        msg = f"swarm: land @{name}"
-        out, code = run_terminal(ctx, worktree.commit_command(path=path, message=msg))
-        text_out = out or ""
-        transcript.append(text_out.strip()[:300])
-        raw_outputs.append(text_out)
-        if not worktree.command_ok(code):
-            # Preserve the worktree and the worker's edits on a failed commit.
-            board.record_event(swarm_id, "land:commit_failed", member=name,
-                               detail=f"exit={code} {text_out.strip()[-300:]}")
-            return {"outcome": "error", "stage": "commit", "exit_code": code,
-                    "detail": "worker commit failed; worktree and edits preserved",
-                    "output": text_out[-800:]}
-    commands = worktree.land_commands(cwd=cwd, branch=branch, base_branch=base)
-    for index, command in enumerate(commands):
-        out, code = run_terminal(ctx, command)
-        text_out = out or ""
-        transcript.append(text_out.strip()[:400])
-        raw_outputs.append(text_out)
-        if not worktree.command_ok(code):
-            if index == len(commands) - 1:
-                # The merge command aborts cleanly and exits non-zero on conflict;
-                # a long conflict message is still a failure via the return code.
-                board.record_event(swarm_id, "land:conflict_aborted", member=name,
-                                   detail=f"branch {branch} vs {base}: merge failed "
-                                          f"(exit={code}), worktree preserved")
-                return {"outcome": "conflict_aborted",
-                        "detail": "merge conflict: aborted, nothing clobbered",
-                        "exit_code": code, "output": "\n".join(transcript)[-800:]}
-            board.record_event(swarm_id, "land:failed", member=name,
-                               detail=f"land setup failed (exit={code}): {text_out[-300:]}")
-            return {"outcome": "error", "stage": "merge_setup", "exit_code": code,
-                    "detail": "land command failed; worktree and edits preserved",
-                    "output": "\n".join(transcript)[-800:]}
-    joined_out = "\n".join(transcript)
-    full_output = "\n".join(raw_outputs)
-    if worktree.land_conflicted(full_output):
-        # Back-compat for hosts/wrappers that report LAND_CONFLICT with exit 0.
-        board.record_event(swarm_id, "land:conflict_aborted", member=name,
-                           detail=f"branch {branch} vs {base}: merge aborted, nothing clobbered")
-        return {"outcome": "conflict_aborted", "detail": "merge conflict: aborted, nothing clobbered",
-                "output": joined_out[-800:]}
-    if path:
-        # Only a confirmed exit-0 commit and merge may remove the worktree.
+        # Only a confirmed exit-0 commit and merge may remove the worktree. A
+        # failed removal keeps the binding so a retry can finish cleanup; git's
+        # already-gone messages count as done.
         for command in worktree.remove_worktree_commands(cwd=cwd, path=path, branch=branch):
             out, code = run_terminal(ctx, command)
-            if not worktree.command_ok(code):
-                board.record_event(swarm_id, "land:cleanup_failed", member=name,
-                                   detail=f"exit={code}: {(out or '')[-160:]}")
+            text_out = out or ""
+            if not worktree.command_ok(code) and not worktree.cleanup_already_done(text_out):
+                board.record_event(
+                    swarm_id, "land:cleanup_failed", member=name,
+                    detail=f"{branch} -> {base}: {command} exit={code}: {text_out[-160:]}",
+                )
+                return {
+                    "outcome": "landed_cleanup_failed",
+                    "detail": (f"{branch} merged into {base}, but cleanup failed; "
+                               f"worktree binding retained for retry "
+                               f"({command} exit={code})"),
+                    "failed_command": command,
+                    "exit_code": code,
+                    "output": text_out[-800:],
+                    "worktree_path": path,
+                    "branch": branch,
+                    "base": base,
+                }
     # The branch is gone after a successful land: clear the row so a second land
     # is a clean no-op instead of merging a deleted branch as a fake conflict.
     board.set_worktree(swarm_id, name, path="", branch="", mode="share", base_branch="")
@@ -1180,10 +1306,11 @@ def _kill_member(ctx: ToolCall, handle: rt.Runtime, swarm: dict, name: str) -> d
     if member["worktree_mode"] == "branch" and member.get("branch"):
         land = _land_member(ctx, handle, swarm, member)
         if land["outcome"] != "landed":
-            reason = ("land conflict, merge aborted" if land["outcome"] == "conflict_aborted"
-                      else f"land failed ({land['outcome']})")
-            return {"outcome": land["outcome"],
-                    "detail": f"@{name} NOT killed: {reason}"}
+            failure = {"outcome": land["outcome"],
+                       "detail": f"@{name} NOT killed: {_land_failure_reason(land)}"}
+            if land["outcome"] == "landed_cleanup_failed":
+                failure.update(_retryable_cleanup_fields(land))
+            return failure
         landed = land["outcome"]
     was_live = states.is_live(member["state"])
     board.set_member_state(swarm_id, name, states.KILLED, "killed (permanent tombstone)")
@@ -1301,10 +1428,11 @@ def swarm_admin(
         if member["worktree_mode"] == "branch" and member.get("branch"):
             land = _land_member(ctx, handle, swarm, member)
             if land["outcome"] != "landed":
-                reason = ("land conflict, merge aborted" if land["outcome"] == "conflict_aborted"
-                          else f"land failed ({land['outcome']})")
-                return {"outcome": land["outcome"],
-                        "detail": f"@{target} not stopped: {reason}"}
+                failure = {"outcome": land["outcome"],
+                           "detail": f"@{target} not stopped: {_land_failure_reason(land)}"}
+                if land["outcome"] == "landed_cleanup_failed":
+                    failure.update(_retryable_cleanup_fields(land))
+                return failure
             landed = land["outcome"]
         was_live = states.is_live(member["state"])
         if member["state"] != states.STOPPED:

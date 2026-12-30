@@ -10,6 +10,7 @@ Covers the maintainer review requirements:
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -399,6 +400,254 @@ class RealGitSafetyTests(RealGitBase):
         self.assertEqual(after["worktree_path"], member["worktree_path"])
         events = [e["kind"] for e in self.handle.board.events(swarm_id)]
         self.assertIn("land:conflict_aborted", events)
+
+
+class WorktreeMarkerTests(unittest.TestCase):
+    def test_land_commands_carry_markers_and_abort_recovery(self):
+        commands = PKG.worktree.land_commands(
+            cwd="/repo root", branch="swarm/s/fix-1", base_branch="main"
+        )
+        merge = commands[-1]
+        for token in ("LAND_OK", "LAND_CONFLICT", "LAND_ABORT_FAILED",
+                      "merge --abort", "merge_rc=$?", "abort_rc=$?", "exit 3"):
+            self.assertIn(token, merge)
+
+    def test_abort_failed_helpers_parse_exit_codes(self):
+        wt = PKG.worktree
+        out = "LAND_ABORT_FAILED merge_rc=1 abort_rc=128\n"
+        self.assertTrue(wt.land_abort_failed(out))
+        self.assertEqual(wt.abort_exit_codes(out), (1, 128))
+        self.assertEqual(wt.abort_exit_codes("LAND_ABORT_FAILED\n"), (None, None))
+        self.assertEqual(wt.abort_exit_codes("plain output\n"), (None, None))
+        self.assertFalse(wt.land_abort_failed("LAND_OK\n"))
+
+    def test_land_succeeded_excludes_conflict_and_abort_failed(self):
+        wt = PKG.worktree
+        self.assertTrue(wt.land_succeeded("LAND_OK\n"))
+        self.assertFalse(wt.land_succeeded("LAND_OK\nLAND_CONFLICT\n"))
+        self.assertFalse(wt.land_succeeded(
+            "LAND_OK\nLAND_ABORT_FAILED merge_rc=1 abort_rc=128\n"))
+        self.assertFalse(wt.land_succeeded("LAND_ABORT_FAILED\n"))
+        self.assertTrue(wt.land_conflicted("LAND_CONFLICT\n"))
+        self.assertFalse(wt.land_conflicted("LAND_ABORT_FAILED merge_rc=1 abort_rc=128\n"))
+
+    def test_cleanup_already_done_matches_only_real_git_messages(self):
+        wt = PKG.worktree
+        self.assertTrue(wt.cleanup_already_done(
+            "fatal: '.swarm-worktrees/s-fix-1' is not a working tree\n"))
+        self.assertTrue(wt.cleanup_already_done(
+            "error: branch 'swarm/s/fix-1' not found.\n"))
+        self.assertFalse(wt.cleanup_already_done(
+            "error: the branch 'swarm/s/fix-1' is not fully merged\n"))
+        self.assertFalse(wt.cleanup_already_done("fatal: something else\n"))
+        self.assertFalse(wt.cleanup_already_done(""))
+
+
+class LandAbortAndCleanupTests(GitSafetyBase):
+    def prepare_member(self):
+        self.open_host()
+        self.start_swarm()
+        goal = self.dispatch_branch_worker()
+        self.bind_and_finish(goal)
+        swarm_id = self.swarm()["id"]
+        before = self.handle.board.member(swarm_id, "fix-1")
+        self.assertEqual(before["worktree_mode"], "branch")
+        self.fake.calls.clear()
+        return swarm_id, before
+
+    def land(self):
+        return self.host.call_tool("swarm_admin", {"action": "land", "name": "fix-1"})
+
+    def test_abort_failure_reports_abort_failed_and_preserves_worktree(self):
+        swarm_id, before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},  # commit
+            {"output": "", "exit_code": 0},  # rev-parse base
+            {"output": "", "exit_code": 0},  # checkout base
+            {"output": "LAND_ABORT_FAILED merge_rc=1 abort_rc=128\n", "exit_code": 3},
+        ]
+        land = self.land()
+        self.assertEqual(land["outcome"], "error")
+        self.assertNotEqual(land["outcome"], "conflict_aborted")
+        self.assertEqual(land.get("stage"), "abort_failed")
+        self.assertNotIn("nothing clobbered", json.dumps(land))
+        self.assertEqual(land.get("merge_exit_code"), 1)
+        self.assertEqual(land.get("abort_exit_code"), 128)
+        self.assertEqual(land.get("branch"), before["branch"])
+        self.assertEqual(land.get("base"), "main")
+        self.assertEqual(land.get("worktree_path"), before["worktree_path"])
+        self.assertIn("LAND_ABORT_FAILED", land.get("output", ""))
+        after = self.handle.board.member(swarm_id, "fix-1")
+        self.assertEqual(after["worktree_mode"], "branch")
+        self.assertEqual(after["branch"], before["branch"])
+        self.assertEqual(after["worktree_path"], before["worktree_path"])
+        events = [e["kind"] for e in self.handle.board.events(swarm_id)]
+        self.assertIn("land:abort_failed", events)
+        self.assertNotIn("land:conflict_aborted", events)
+        commands = self.commands_after(0)
+        self.assertFalse(any("worktree remove" in c or "branch -D" in c for c in commands))
+
+    def test_cleanup_failure_retains_binding_and_returns_retryable(self):
+        swarm_id, before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},                 # commit
+            {"output": "", "exit_code": 0},                 # rev-parse base
+            {"output": "", "exit_code": 0},                 # checkout base
+            {"output": "LAND_OK\n", "exit_code": 0},        # merge
+            {"output": "", "exit_code": 0},                 # worktree remove
+            {"output": "error: the branch 'swarm/x/fix-1' is not fully merged\n",
+             "exit_code": 1},                               # branch -D
+        ]
+        land = self.land()
+        self.assertEqual(land["outcome"], "landed_cleanup_failed")
+        self.assertNotEqual(land["outcome"], "landed")
+        after = self.handle.board.member(swarm_id, "fix-1")
+        self.assertEqual(after["worktree_mode"], "branch")
+        self.assertEqual(after["branch"], before["branch"])
+        self.assertEqual(after["worktree_path"], before["worktree_path"])
+        self.assertEqual(after["base_branch"], before["base_branch"])
+        self.assertEqual(after["base_branch"], "main")
+        events = [e["kind"] for e in self.handle.board.events(swarm_id)]
+        self.assertIn("land:cleanup_failed", events)
+        self.assertNotIn("land:ok", events)
+        self.assertIn("branch -D", land.get("failed_command", ""))
+        self.assertEqual(land.get("exit_code"), 1)
+        self.assertEqual(land.get("worktree_path"), before["worktree_path"])
+        self.assertEqual(land.get("branch"), before["branch"])
+        self.assertEqual(land.get("base"), "main")
+
+    def test_cleanup_retry_is_idempotent_and_clears_binding(self):
+        swarm_id, before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "LAND_OK\n", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "error: branch not fully merged\n", "exit_code": 1},
+        ]
+        first = self.land()
+        self.assertEqual(first["outcome"], "landed_cleanup_failed")
+        self.fake.calls.clear()
+        self.fake.terminal_plan = [
+            {"output": f"fatal: '{before['worktree_path']}' is not a working tree\n",
+             "exit_code": 128},
+            {"output": "Deleted branch swarm/x/fix-1 (was abc1234).\n", "exit_code": 0},
+        ]
+        second = self.land()
+        self.assertEqual(second["outcome"], "landed")
+        after = self.handle.board.member(swarm_id, "fix-1")
+        self.assertEqual(after["worktree_mode"], "share")
+        self.assertEqual(after["branch"], "")
+        self.assertEqual(after["worktree_path"], "")
+        self.assertEqual(after["base_branch"], "")
+        events = [e["kind"] for e in self.handle.board.events(swarm_id)]
+        self.assertIn("land:ok", events)
+        commands = self.commands_after(0)
+        self.assertEqual(len(commands), 2, commands)
+        self.assertFalse(any("merge --no-ff" in c for c in commands), commands)
+        self.assertFalse(any("commit -m" in c for c in commands), commands)
+
+    def test_cleanup_retry_ignores_join_only_land_events(self):
+        # A retry may stop/join an ACTIVE member first, which records
+        # land:joined events; that must not hide the pending cleanup failure.
+        swarm_id, before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "LAND_OK\n", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "error: branch not fully merged\n", "exit_code": 1},
+        ]
+        self.assertEqual(self.land()["outcome"], "landed_cleanup_failed")
+        self.handle.board.record_event(
+            swarm_id, "land:joined", member="fix-1", detail="status=stop_recorded"
+        )
+        self.fake.calls.clear()
+        self.fake.terminal_plan = [
+            {"output": f"fatal: '{before['worktree_path']}' is not a working tree\n",
+             "exit_code": 128},
+            {"output": "Deleted branch (was abc1234).\n", "exit_code": 0},
+        ]
+        second = self.land()
+        self.assertEqual(second["outcome"], "landed")
+        commands = self.commands_after(0)
+        self.assertEqual(len(commands), 2, commands)
+        self.assertFalse(any("merge --no-ff" in c for c in commands), commands)
+        after = self.handle.board.member(swarm_id, "fix-1")
+        self.assertEqual(after["worktree_mode"], "share")
+        self.assertEqual(after["branch"], "")
+
+    def test_backcompat_abort_failed_marker_wins_over_conflict_marker(self):
+        swarm_id, _before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "LAND_CONFLICT\nLAND_ABORT_FAILED merge_rc=1 abort_rc=128\n",
+             "exit_code": 0},
+        ]
+        land = self.land()
+        self.assertEqual(land["outcome"], "error")
+        self.assertEqual(land.get("stage"), "abort_failed")
+        self.assertNotIn("nothing clobbered", json.dumps(land))
+        self.assertEqual(land.get("merge_exit_code"), 1)
+        self.assertEqual(land.get("abort_exit_code"), 128)
+        events = [e["kind"] for e in self.handle.board.events(swarm_id)]
+        self.assertIn("land:abort_failed", events)
+        self.assertNotIn("land:conflict_aborted", events)
+
+    def test_kill_on_landed_cleanup_failed_leaves_member_unchanged(self):
+        swarm_id, before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "LAND_OK\n", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "error: branch not fully merged\n", "exit_code": 1},
+        ]
+        first = self.land()
+        self.assertEqual(first["outcome"], "landed_cleanup_failed")
+        state_before = self.handle.board.member(swarm_id, "fix-1")["state"]
+        pending_before = len(self.handle.board.pending_deliveries(swarm_id))
+        self.fake.calls.clear()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},
+            {"output": "error: branch not fully merged\n", "exit_code": 1},
+        ]
+        kill = self.host.call_tool("swarm_admin", {"action": "kill", "name": "fix-1"})
+        self.assertEqual(kill["outcome"], "landed_cleanup_failed")
+        self.assertIn("NOT killed", kill["detail"])
+        self.assertIn("retryable", kill["detail"])
+        self.assertNotIn("land conflict, merge aborted", kill["detail"])
+        after = self.handle.board.member(swarm_id, "fix-1")
+        self.assertEqual(after["state"], state_before)
+        self.assertNotEqual(after["state"], states.KILLED)
+        self.assertEqual(after["worktree_mode"], "branch")
+        self.assertEqual(after["branch"], before["branch"])
+        self.assertIn("branch -D", kill.get("failed_command", ""))
+        self.assertEqual(kill.get("exit_code"), 1)
+        self.assertEqual(kill.get("worktree_path"), before["worktree_path"])
+        self.assertEqual(kill.get("branch"), before["branch"])
+        self.assertEqual(kill.get("base"), "main")
+        self.assertEqual(len(self.handle.board.pending_deliveries(swarm_id)), pending_before)
+
+    def test_kill_on_abort_failed_reports_land_failed_stage(self):
+        swarm_id, _before = self.prepare_member()
+        self.fake.terminal_plan = [
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "", "exit_code": 0},
+            {"output": "LAND_ABORT_FAILED merge_rc=1 abort_rc=128\n", "exit_code": 3},
+        ]
+        kill = self.host.call_tool("swarm_admin", {"action": "kill", "name": "fix-1"})
+        self.assertEqual(kill["outcome"], "error")
+        self.assertIn("land failed (error:abort_failed)", kill["detail"])
+        self.assertNotIn("land conflict, merge aborted", kill["detail"])
+        after = self.handle.board.member(swarm_id, "fix-1")
+        self.assertNotEqual(after["state"], states.KILLED)
 
 
 if __name__ == "__main__":
